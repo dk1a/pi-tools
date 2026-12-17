@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""Portable tests for the standalone pi_task helper using a fake pi."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().with_name("pi_task.py")
+
+FAKE_PI = """\
+#!{python}
+import fcntl, json, os, re, signal, sys, time
+from pathlib import Path
+
+state = Path(os.environ["FAKE_PI_STATE_DIR"])
+state.mkdir(parents=True, exist_ok=True)
+args = sys.argv[1:]
+prompt = args[-1] if args else ""
+sid = args[args.index("--session-id") + 1] if "--session-id" in args else ""
+safe_sid = re.sub(r"[^A-Za-z0-9_.-]", "_", sid)
+
+lock = os.open(state / "counter.lock", os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(lock, fcntl.LOCK_EX)
+try:
+    count_path = state / ("count-" + safe_sid)
+    try:
+        count = int(count_path.read_text())
+    except Exception:
+        count = 0
+    count += 1
+    count_path.write_text(str(count))
+    record = {{
+        "argv": args, "cwd": os.getcwd(), "pid": os.getpid(), "ppid": os.getppid(),
+        "session_id": sid, "call": count, "prompt": prompt, "time": time.time(),
+    }}
+    with open(state / "invocations.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\\n")
+finally:
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    os.close(lock)
+
+def mode_from_prompt(default):
+    match = re.search(r"fake-mode:\\s*([A-Za-z0-9_-]+)", prompt)
+    return match.group(1) if match else default
+
+mode = os.environ.get("FAKE_PI_MODE") or mode_from_prompt("success")
+match = re.search(r"fake-sleep:\\s*([0-9.]+)", prompt)
+delay = float(match.group(1)) if match else float(os.environ.get("FAKE_PI_SLEEP", "0.4"))
+(state / ("started-" + safe_sid)).write_text(str(os.getpid()))
+
+def finish(message, code=0, err=False):
+    stream = sys.stderr if err else sys.stdout
+    stream.write(message + "\\n")
+    stream.flush()
+    raise SystemExit(code)
+
+if mode == "success":
+    finish("fake pi success " + sid + " call " + str(count))
+if mode == "sleep":
+    time.sleep(delay)
+    finish("fake pi sleep done " + sid)
+if mode == "barrier":
+    need = int(os.environ.get("FAKE_PI_BARRIER", "2"))
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        if len(list(state.glob("started-*"))) >= need:
+            break
+        time.sleep(0.02)
+    else:
+        finish("barrier timeout", 2, err=True)
+    finish("fake pi barrier done " + sid)
+if mode == "provider-once":
+    if count == 1:
+        finish("Provider error: 503 upstream unavailable", 1, err=True)
+    finish("fake pi provider retry success " + sid)
+if mode == "fail":
+    finish("synthetic worker failure", 3, err=True)
+if mode == "hang-once":
+    if count == 1:
+        time.sleep(5)
+    finish("fake pi hang-once done " + sid)
+if mode == "signal-once":
+    if count == 1:
+        os.kill(os.getpid(), signal.SIGTERM)
+    finish("fake pi signal-once done " + sid)
+finish("unknown fake mode " + mode, 4, err=True)
+"""
+
+
+class PiTaskTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory(prefix="pi-task-test-")
+        self.root = Path(self.td.name).resolve()
+        self.bin = self.root / "fakebin"
+        self.bin.mkdir()
+        self.state = self.root / "fake-pi-state"
+        self.state.mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        script = self.bin / "pi"
+        script.write_text(FAKE_PI.format(python=sys.executable), encoding="utf-8")
+        script.chmod(0o755)
+        self.env = os.environ.copy()
+        self.env.update({
+            "HOME": str(self.home),
+            "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+            "FAKE_PI_STATE_DIR": str(self.state),
+            "CODEX_THREAD_ID": "thread-test-1",
+        })
+
+    def tearDown(self) -> None:
+        pids: set[int] = set()
+        for record in self.invocations():
+            pid = record.get("pid")
+            ppid = record.get("ppid")
+            if isinstance(pid, int) and pid != os.getpid():
+                pids.add(pid)
+            if isinstance(ppid, int) and ppid != os.getpid():
+                pids.add(ppid)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(0.02)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        self.td.cleanup()
+
+    def run_cli(
+        self,
+        *args: str,
+        timeout: int = 15,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = self.env.copy()
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, "-B", "-I", str(SCRIPT), *args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def plan(self, name: str, workers: list[dict[str, object]], **extra: object) -> Path:
+        data: dict[str, object] = {"objective": "Ship feature X", "workers": workers}
+        data.update(extra)
+        path = self.root / f"plan-{name}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def brief(self, name: str, text: str) -> Path:
+        path = self.root / f"brief-{name}.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def manifest(self, name: str) -> dict:
+        return json.loads((self.root / "tmp" / "pi" / "tasks" / name / "manifest.json").read_text())
+
+    def invocations(self) -> list[dict]:
+        path = self.state / "invocations.jsonl"
+        if not path.is_file():
+            return []
+        records = []
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            if raw.strip():
+                records.append(json.loads(raw))
+        return records
+
+    def wait_for_invocations(self, count: int, timeout: float = 6.0) -> list[dict]:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            records = self.invocations()
+            if len(records) >= count:
+                return records
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for {count} fake pi invocation(s)")
+
+    def wait_pid_gone(self, pid: int, timeout: float = 3.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.02)
+        self.fail(f"process {pid} did not exit")
+
+    def parse_ts(self, value: str) -> float:
+        from datetime import datetime
+        self.assertTrue(value.endswith("Z"), value)
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        self.assertIsNotNone(parsed.tzinfo)
+        self.assertEqual(parsed.utcoffset().total_seconds(), 0)
+        return parsed.timestamp()
+
+    def replace_region(self, text: str, name: str, body: str) -> str:
+        pattern = re.compile(
+            rf"(<!-- pi-task:{re.escape(name)}:begin -->\n).*?(<!-- pi-task:{re.escape(name)}:end -->)",
+            re.DOTALL,
+        )
+        replaced, count = pattern.subn(lambda m: m.group(1) + body + "\n" + m.group(2), text)
+        self.assertEqual(count, 1)
+        return replaced
+
+    def region(self, text: str, name: str) -> str:
+        match = re.search(
+            rf"<!-- pi-task:{re.escape(name)}:begin -->\n(.*?)<!-- pi-task:{re.escape(name)}:end -->",
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def test_parallel_start_manifest_prompts_and_detached_execution(self) -> None:
+        guide = self.home / ".local" / "share" / "pi-tools" / "worker.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text("SHOULD_NOT_BE_INLINED\n", encoding="utf-8")
+        plan = self.plan(
+            "parallel",
+            [
+                {"name": "alpha", "owns": ["src/a"], "brief": "fake-mode: barrier\nDo alpha work"},
+                {
+                    "name": "beta",
+                    "owns": ["tests"],
+                    "brief": "fake-mode: barrier\nDo beta work",
+                    "read_only": True,
+                },
+            ],
+            codex="rollouts/thread.jsonl",
+            decisions=["Use option A"],
+        )
+        started = time.time()
+        result = self.run_cli("start", "parallel", "--plan", str(plan))
+        elapsed = time.time() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(elapsed, 2.0, "start should return without waiting for workers")
+
+        waited = self.run_cli("wait", "parallel")
+        self.assertEqual(waited.returncode, 0, waited.stderr + waited.stdout)
+        self.assertIn("outstanding: none", waited.stdout)
+        self.assertIn("worker alpha: complete", waited.stdout)
+        self.assertIn("worker beta: complete", waited.stdout)
+
+        manifest = self.manifest("parallel")
+        self.assertEqual(manifest["name"], "parallel")
+        self.parse_ts(manifest["started_at"])
+        self.assertIsNone(manifest["ended_at"])
+        self.assertEqual(manifest["codex"], "rollouts/thread.jsonl")
+        self.assertEqual(manifest["codex_thread_id"], "thread-test-1")
+        self.assertEqual([p["name"] for p in manifest["phases"]], ["dispatch"])
+        self.parse_ts(manifest["phases"][0]["started_at"])
+        session_ids = [manifest["workers"][w]["session_id"] for w in ("alpha", "beta")]
+        self.assertEqual(len(set(session_ids)), 2)
+        for worker in ("alpha", "beta"):
+            info = manifest["workers"][worker]
+            self.assertTrue(info["session_id"].startswith("pt-"))
+            self.assertEqual(len(info["attempts"]), 1)
+            attempt = info["attempts"][0]
+            self.assertEqual(attempt["kind"], "start")
+            self.parse_ts(attempt["started_at"])
+            self.parse_ts(attempt["ended_at"])
+            self.assertEqual(attempt["exit_code"], 0)
+            self.assertTrue((self.root / attempt["log"]).is_file())
+        logs = [manifest["workers"][w]["attempts"][0]["log"] for w in ("alpha", "beta")]
+        self.assertEqual(len(set(logs)), 2)
+
+        records = self.invocations()
+        self.assertEqual(len(records), 2)
+        by_session = {record["session_id"]: record for record in records}
+        alpha = by_session[manifest["workers"]["alpha"]["session_id"]]
+        beta = by_session[manifest["workers"]["beta"]["session_id"]]
+        for record, writable in ((alpha, True), (beta, False)):
+            argv = record["argv"]
+            self.assertIn("-p", argv)
+            self.assertEqual(argv[argv.index("--model") + 1], "opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(argv[argv.index("--session-id") + 1], record["session_id"])
+            self.assertIn("--", argv)
+            self.assertEqual(argv[-1], record["prompt"])
+            self.assertIn(record["session_id"], record["prompt"])
+            self.assertIn("Ship feature X", record["prompt"])
+            self.assertIn(f"pi-evidence run {record['session_id']}", record["prompt"])
+            self.assertIn("Respect ownership", record["prompt"])
+            self.assertIn("## Plan decisions", record["prompt"])
+            self.assertIn("Use option A", record["prompt"])
+            self.assertNotIn("SHOULD_NOT_BE_INLINED", record["prompt"])
+            for forbidden in (
+                "--approve", "-a", "--no-approve", "--dangerously-skip-permissions",
+                "--yolo", "--allow-all",
+            ):
+                self.assertNotIn(forbidden, argv)
+            if writable:
+                self.assertNotIn("--no-extensions", argv)
+                self.assertNotIn("--tools", argv)
+            else:
+                self.assertIn("--no-extensions", argv)
+                self.assertEqual(argv[argv.index("--tools") + 1], "read,grep,find,ls")
+        self.assertIn("Do alpha work", alpha["prompt"])
+        self.assertIn("Do beta work", beta["prompt"])
+        self.assertIn(
+            f"Read ~/.local/share/pi-tools/worker.md. Task ID {alpha['session_id']}.",
+            alpha["prompt"],
+        )
+        self.assertNotIn("Read ~/.local/share/pi-tools/worker.md", beta["prompt"])
+
+        for worker in ("alpha", "beta"):
+            log_text = (self.root / manifest["workers"][worker]["attempts"][0]["log"]).read_text()
+            self.assertIn("fake pi barrier done", log_text)
+            self.assertIn(manifest["workers"][worker]["session_id"], log_text)
+
+        status = self.run_cli("status", "parallel")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("task parallel: active", status.stdout)
+        self.assertIn("codex_thread_id: thread-test-1", status.stdout)
+        self.assertIn("workers: 2 (complete=2)", status.stdout)
+
+    def test_plan_validation_rejects_bad_plans(self) -> None:
+        cases = [
+            (
+                "overlap-exact",
+                [
+                    {"name": "a", "owns": ["src"], "brief": "one"},
+                    {"name": "b", "owns": ["src"], "brief": "two"},
+                ],
+            ),
+            (
+                "overlap-nested",
+                [
+                    {"name": "a", "owns": ["src"], "brief": "one"},
+                    {"name": "b", "owns": ["src/file.py"], "brief": "two"},
+                ],
+            ),
+            (
+                "overlap-root",
+                [
+                    {"name": "a", "owns": ["."], "brief": "one"},
+                    {"name": "b", "owns": ["src/a"], "brief": "two"},
+                ],
+            ),
+            (
+                "duplicate",
+                [
+                    {"name": "a", "owns": ["src"], "brief": "one"},
+                    {"name": "a", "owns": ["tests"], "brief": "two"},
+                ],
+            ),
+            ("absolute", [{"name": "a", "owns": ["/tmp/x"], "brief": "one"}]),
+            ("escape", [{"name": "a", "owns": ["../x"], "brief": "one"}]),
+            ("bad-readonly", [{"name": "a", "owns": ["src"], "brief": "one", "read_only": "yes"}]),
+            ("empty-workers", []),
+        ]
+        for name, workers in cases:
+            with self.subTest(name=name):
+                plan = self.plan(name, workers)
+                result = self.run_cli("start", name, "--plan", str(plan))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("error:", result.stderr)
+                self.assertFalse((self.root / "tmp" / "pi" / "tasks" / name).exists())
+        bad = self.root / "bad-objective.json"
+        bad.write_text(json.dumps({"objective": "", "workers": [{"name": "a", "owns": ["x"], "brief": "b"}]}))
+        self.assertNotEqual(self.run_cli("start", "badobj", "--plan", str(bad)).returncode, 0)
+        self.assertNotEqual(self.run_cli("status", "missing").returncode, 0)
+
+        good = self.plan("dup-start", [{"name": "a", "owns": ["src"], "brief": "fake-mode: success"}])
+        self.assertEqual(self.run_cli("start", "dup-start", "--plan", str(good)).returncode, 0)
+        self.assertEqual(self.run_cli("wait", "dup-start").returncode, 0)
+        again = self.run_cli("start", "dup-start", "--plan", str(good))
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("already exists", again.stderr)
+
+    def test_followup_lock_unique_logs_and_stable_session_id(self) -> None:
+        sleep_plan = self.plan(
+            "locks",
+            [{"name": "w", "owns": ["src"], "brief": "fake-mode: sleep\nfake-sleep: 0.7\nInitial work"}],
+            decisions=["Keep it stable"],
+        )
+        started = time.time()
+        result = self.run_cli("start", "locks", "--plan", str(sleep_plan))
+        elapsed = time.time() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(elapsed, 0.6, "start must detach and return promptly")
+        self.wait_for_invocations(1)
+
+        busy_brief = self.brief("busy", "fake-mode: success\nShould not overlap")
+        busy = self.run_cli("followup", "locks", "w", "--brief", str(busy_brief))
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("busy", busy.stderr + busy.stdout)
+        self.assertEqual(len(self.manifest("locks")["workers"]["w"]["attempts"]), 1)
+
+        waited = self.run_cli("wait", "locks")
+        self.assertEqual(waited.returncode, 0, waited.stderr + waited.stdout)
+        sid = self.manifest("locks")["workers"]["w"]["session_id"]
+
+        follow_brief = self.brief("follow1", "fake-mode: success\nCorrection one")
+        follow = self.run_cli("followup", "locks", "w", "--brief", str(follow_brief))
+        self.assertEqual(follow.returncode, 0, follow.stderr)
+        self.assertEqual(self.run_cli("wait", "locks").returncode, 0)
+        first_records = self.invocations()
+        self.assertEqual(len(first_records), 2)
+        self.assertIn("Correction one", first_records[-1]["prompt"])
+        self.assertIn(sid, first_records[-1]["prompt"])
+        self.assertIn("Keep it stable", first_records[-1]["prompt"])
+        self.assertIn(f"pi-evidence run {sid}", first_records[-1]["prompt"])
+        self.assertNotIn("Read ~/.local/share/pi-tools/worker.md", first_records[-1]["prompt"])
+        self.assertNotIn("Installed guide", first_records[-1]["prompt"])
+
+        slow_brief = self.brief("follow2", "fake-mode: sleep\nfake-sleep: 0.5\nCorrection two")
+        background_env = self.env.copy()
+        background = subprocess.Popen(
+            [sys.executable, "-B", "-I", str(SCRIPT), "followup", "locks", "w", "--brief", str(slow_brief)],
+            cwd=self.root,
+            env=background_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.wait_for_invocations(3)
+        race_brief = self.brief("follow3", "fake-mode: success\nMust be rejected")
+        race = self.run_cli("followup", "locks", "w", "--brief", str(race_brief))
+        self.assertNotEqual(race.returncode, 0)
+        self.assertIn("busy", race.stderr + race.stdout)
+        out, err = background.communicate(timeout=5)
+        self.assertEqual(background.returncode, 0, err)
+        self.assertEqual(self.run_cli("wait", "locks").returncode, 0)
+
+        manifest = self.manifest("locks")
+        info = manifest["workers"]["w"]
+        self.assertEqual(info["session_id"], sid)
+        self.assertEqual([a["kind"] for a in info["attempts"]], ["start", "followup", "followup"])
+        logs = [a["log"] for a in info["attempts"]]
+        self.assertEqual(len(set(logs)), 3)
+        for log in logs:
+            self.assertTrue((self.root / log).is_file())
+        self.assertTrue(all(a["exit_code"] == 0 for a in info["attempts"]))
+        self.assertEqual(
+            len(list((self.root / "tmp" / "pi" / "tasks" / "locks" / "briefs").glob("*.md"))), 3
+        )
+        self.assertIn("Correction two", self.invocations()[-1]["prompt"])
+
+        unknown = self.run_cli("followup", "locks", "nobody", "--brief", str(race_brief))
+        self.assertNotEqual(unknown.returncode, 0)
+
+    def test_provider_failure_interruption_and_resume(self) -> None:
+        plan = self.plan(
+            "recover",
+            [{"name": "w", "owns": ["src"], "brief": "fake-mode: provider-once\nRetry me"}],
+        )
+        self.assertEqual(self.run_cli("start", "recover", "--plan", str(plan)).returncode, 0)
+        failed = self.run_cli("wait", "recover")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("worker w: provider_failure", failed.stdout)
+        self.assertIn("outstanding: w (provider_failure)", failed.stdout)
+        manifest = self.manifest("recover")
+        attempt = manifest["workers"]["w"]["attempts"][0]
+        self.assertEqual(attempt["exit_code"], 1)
+        self.parse_ts(attempt["ended_at"])
+        self.assertIn("Provider error", (self.root / attempt["log"]).read_text())
+        sid = manifest["workers"]["w"]["session_id"]
+
+        resumed = self.run_cli("resume", "recover")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertIn("kind=retry", resumed.stdout)
+        self.assertEqual(self.run_cli("wait", "recover").returncode, 0)
+        manifest = self.manifest("recover")
+        attempts = manifest["workers"]["w"]["attempts"]
+        self.assertEqual([a["kind"] for a in attempts], ["start", "retry"])
+        self.assertEqual(manifest["workers"]["w"]["session_id"], sid)
+        self.assertEqual(len({a["log"] for a in attempts}), 2)
+        self.assertEqual([a["exit_code"] for a in attempts], [1, 0])
+        self.assertIn("provider retry success", (self.root / attempts[1]["log"]).read_text())
+        self.assertEqual(len(self.invocations()), 2)
+        self.assertEqual(self.invocations()[1]["session_id"], sid)
+        self.assertIn("Retry me", self.invocations()[1]["prompt"])
+        nothing = self.run_cli("resume", "recover")
+        self.assertEqual(nothing.returncode, 0)
+        self.assertIn("nothing to resume", nothing.stdout)
+
+        signal_plan = self.plan(
+            "interrupted",
+            [{"name": "w", "owns": ["src"], "brief": "fake-mode: signal-once\nRetry signal"}],
+        )
+        self.assertEqual(self.run_cli("start", "interrupted", "--plan", str(signal_plan)).returncode, 0)
+        interrupted = self.run_cli("wait", "interrupted")
+        self.assertEqual(interrupted.returncode, 1)
+        self.assertIn("worker w: interrupted", interrupted.stdout)
+        manifest = self.manifest("interrupted")
+        self.assertEqual(manifest["workers"]["w"]["attempts"][0]["exit_code"], 143)
+        self.assertEqual(self.run_cli("resume", "interrupted").returncode, 0)
+        self.assertEqual(self.run_cli("wait", "interrupted").returncode, 0)
+        manifest = self.manifest("interrupted")
+        self.assertEqual(
+            [a["kind"] for a in manifest["workers"]["w"]["attempts"]], ["start", "retry"]
+        )
+
+        missing_plan = self.plan(
+            "missing-pi",
+            [{"name": "w", "owns": ["src"], "brief": "fake-mode: success\nMissing pi"}],
+        )
+        missing_start = self.run_cli(
+            "start", "missing-pi", "--plan", str(missing_plan),
+            env_extra={"PATH": str(self.root / "emptybin")},
+        )
+        self.assertEqual(missing_start.returncode, 0, missing_start.stderr)
+        missing = self.run_cli("wait", "missing-pi")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("worker w: failed", missing.stdout)
+        manifest = self.manifest("missing-pi")
+        attempt = manifest["workers"]["w"]["attempts"][0]
+        self.assertEqual(attempt["exit_code"], 127)
+        self.assertIn("failed to launch pi", (self.root / attempt["log"]).read_text())
+        self.assertEqual(self.run_cli("resume", "missing-pi").returncode, 0)
+        self.assertEqual(self.run_cli("wait", "missing-pi").returncode, 0)
+
+    def test_killed_runner_and_stale_interruption_detection(self) -> None:
+        plan = self.plan(
+            "stale",
+            [{"name": "w", "owns": ["src"], "brief": "fake-mode: hang-once\nHang once"}],
+        )
+        self.assertEqual(self.run_cli("start", "stale", "--plan", str(plan)).returncode, 0)
+        records = self.wait_for_invocations(1)
+        runner_pid = records[0]["ppid"]
+        pi_pid = records[0]["pid"]
+        sid = records[0]["session_id"]
+        self.assertNotEqual(runner_pid, pi_pid)
+
+        os.kill(runner_pid, signal.SIGKILL)
+        self.wait_pid_gone(runner_pid)
+
+        # The fake pi still holds the inherited worker lock, so the attempt stays running.
+        still_running = self.run_cli("status", "stale")
+        self.assertEqual(still_running.returncode, 0, still_running.stderr)
+        self.assertIn("worker w: running", still_running.stdout)
+        self.assertIsNone(self.manifest("stale")["workers"]["w"]["attempts"][0]["ended_at"])
+
+        os.kill(pi_pid, signal.SIGTERM)
+        self.wait_pid_gone(pi_pid)
+        repaired = self.run_cli("status", "stale")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertIn("worker w: interrupted", repaired.stdout)
+        manifest = self.manifest("stale")
+        attempt = manifest["workers"]["w"]["attempts"][0]
+        self.assertEqual(attempt["exit_code"], 130)
+        self.parse_ts(attempt["ended_at"])
+        log_text = (self.root / attempt["log"]).read_text()
+        self.assertIn("runner not active; marked interrupted", log_text)
+
+        resumed = self.run_cli("resume", "stale")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.run_cli("wait", "stale").returncode, 0)
+        manifest = self.manifest("stale")
+        attempts = manifest["workers"]["w"]["attempts"]
+        self.assertEqual([a["kind"] for a in attempts], ["start", "retry"])
+        self.assertEqual(manifest["workers"]["w"]["session_id"], sid)
+        self.assertEqual([a["exit_code"] for a in attempts], [130, 0])
+        self.assertIn("hang-once done", (self.root / attempts[1]["log"]).read_text())
+
+    def test_phase_report_finish_and_preserved_notes(self) -> None:
+        plan = self.plan(
+            "handoff",
+            [{"name": "w", "owns": ["src/a"], "brief": "fake-mode: success\nDo the work", "read_only": False}],
+            codex="rollout.jsonl",
+            decisions=["Approve plan A", "Keep API stable"],
+        )
+        self.assertEqual(self.run_cli("start", "handoff", "--plan", str(plan)).returncode, 0)
+        self.assertEqual(self.run_cli("wait", "handoff").returncode, 0)
+        manifest = self.manifest("handoff")
+        sid = manifest["workers"]["w"]["session_id"]
+        log = manifest["workers"]["w"]["attempts"][0]["log"]
+
+        report = self.run_cli("report", "handoff")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("handoff: tmp/pi/tasks/handoff/handoff.md", report.stdout)
+        handoff = self.root / "tmp" / "pi" / "tasks" / "handoff" / "handoff.md"
+        text = handoff.read_text()
+        for expected in (
+            "# Task handoff", "## Objective", "Ship feature X", "## User decisions",
+            "- Approve plan A", "## Checkout changes", "## Workers and IDs", sid,
+            "## Verification", log, "## Risks", "## Evidence",
+            "tmp/pi/tasks/handoff/manifest.json", "## Notes", "rollout.jsonl",
+        ):
+            self.assertIn(expected, text)
+        self.assertEqual(self.region(text, "notes").strip(), "")
+
+        text = self.replace_region(text, "notes", "Manual note: keep this  \nsecond line")
+        text = self.replace_region(text, "user-decisions", "- Approve plan A\n- Manual decision")
+        text = self.replace_region(text, "checkout-changes", "- touched src/a")
+        handoff.write_text(text)
+        again = self.run_cli("report", "handoff")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        preserved = handoff.read_text()
+        self.assertIn("Manual note: keep this  \nsecond line", self.region(preserved, "notes"))
+        self.assertIn("Manual decision", self.region(preserved, "user-decisions"))
+        self.assertIn("touched src/a", self.region(preserved, "checkout-changes"))
+
+        self.assertEqual(self.run_cli("phase", "handoff", "supervision").returncode, 0)
+        self.assertEqual(self.run_cli("phase", "handoff", "acceptance").returncode, 0)
+        unchanged = self.run_cli("phase", "handoff", "acceptance")
+        self.assertEqual(unchanged.returncode, 0)
+        invalid = self.run_cli("phase", "handoff", "bogus")
+        self.assertNotEqual(invalid.returncode, 0)
+        manifest = self.manifest("handoff")
+        self.assertEqual(
+            [item["name"] for item in manifest["phases"]],
+            ["dispatch", "supervision", "acceptance"],
+        )
+        times = [self.parse_ts(item["started_at"]) for item in manifest["phases"]]
+        self.assertEqual(times, sorted(times))
+
+        finished = self.run_cli("finish", "handoff")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        manifest = self.manifest("handoff")
+        while_ended = manifest["ended_at"]
+        self.assertIsNotNone(while_ended)
+        self.parse_ts(while_ended)
+        self.assertIn("started_at:", finished.stdout)
+        self.assertIn("ended_at:", finished.stdout)
+        self.assertNotEqual(self.run_cli("finish", "handoff").returncode, 0)
+        self.assertNotEqual(self.run_cli("phase", "handoff", "integration").returncode, 0)
+        after_finish = self.brief("after", "Should not start")
+        self.assertNotEqual(
+            self.run_cli("followup", "handoff", "w", "--brief", str(after_finish)).returncode, 0
+        )
+        self.assertNotEqual(self.run_cli("resume", "handoff").returncode, 0)
+        final_report = self.run_cli("report", "handoff")
+        self.assertEqual(final_report.returncode, 0)
+        self.assertIn("task handoff: finished", final_report.stdout)
+        self.assertIn(
+            "Manual note: keep this", self.region(handoff.read_text(), "notes")
+        )
+        self.assertEqual(self.manifest("handoff")["ended_at"], while_ended)
+
+    def test_symlink_aliases_and_escapes_rejected(self) -> None:
+        real = self.root / "realdir"
+        real.mkdir()
+        os.symlink(real, self.root / "aliasdir")
+        alias_plan = self.plan(
+            "symlink-alias",
+            [
+                {"name": "a", "owns": ["realdir"], "brief": "one"},
+                {"name": "b", "owns": ["aliasdir"], "brief": "two"},
+            ],
+        )
+        alias = self.run_cli("start", "symlink-alias", "--plan", str(alias_plan))
+        self.assertNotEqual(alias.returncode, 0)
+        self.assertIn("symlink", alias.stderr)
+        self.assertFalse((self.root / "tmp" / "pi" / "tasks" / "symlink-alias").exists())
+
+        outside = tempfile.TemporaryDirectory(prefix="pi-task-outside-")
+        self.addCleanup(outside.cleanup)
+        os.symlink(Path(outside.name), self.root / "escape-link")
+        escape_plan = self.plan(
+            "symlink-escape",
+            [{"name": "a", "owns": ["escape-link"], "brief": "one"}],
+        )
+        escape = self.run_cli("start", "symlink-escape", "--plan", str(escape_plan))
+        self.assertNotEqual(escape.returncode, 0)
+        self.assertIn("symlink", escape.stderr)
+        self.assertFalse((self.root / "tmp" / "pi" / "tasks" / "symlink-escape").exists())
+
+        nested_plan = self.plan(
+            "symlink-nested",
+            [{"name": "a", "owns": ["aliasdir/child"], "brief": "one"}],
+        )
+        nested = self.run_cli("start", "symlink-nested", "--plan", str(nested_plan))
+        self.assertNotEqual(nested.returncode, 0)
+        self.assertIn("symlink", nested.stderr)
+
+    def test_case_collision_rejected_on_case_insensitive_volume(self) -> None:
+        import pi_task
+
+        direct_plan = self.plan(
+            "case-direct",
+            [
+                {"name": "a", "owns": ["Src"], "brief": "one"},
+                {"name": "b", "owns": ["src"], "brief": "two"},
+            ],
+        )
+        with mock.patch.object(pi_task, "_case_insensitive_volume", return_value=True):
+            with self.assertRaises(pi_task.TaskError) as ctx:
+                pi_task._load_plan(self.root, str(direct_plan))
+        self.assertIn("case-insensitive", str(ctx.exception))
+
+        nested_plan = self.plan(
+            "case-nested",
+            [
+                {"name": "a", "owns": ["Src"], "brief": "one"},
+                {"name": "b", "owns": ["src/sub"], "brief": "two"},
+            ],
+        )
+        with mock.patch.object(pi_task, "_case_insensitive_volume", return_value=True):
+            with self.assertRaises(pi_task.TaskError):
+                pi_task._load_plan(self.root, str(nested_plan))
+
+        probe = self.root / "CaseProbeAbC"
+        probe.write_text("x", encoding="utf-8")
+        try:
+            insensitive = (self.root / "CASEPROBEABC").exists()
+        finally:
+            probe.unlink()
+        if insensitive:
+            e2e_plan = self.plan(
+                "case-e2e",
+                [
+                    {"name": "a", "owns": ["MixedCase"], "brief": "one"},
+                    {"name": "b", "owns": ["mixedcase"], "brief": "two"},
+                ],
+            )
+            result = self.run_cli("start", "case-e2e", "--plan", str(e2e_plan))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("case-insensitive", result.stderr)
+
+    def test_private_run_rejects_bad_lock_and_stale_attempt(self) -> None:
+        plan = self.plan(
+            "private",
+            [{"name": "w", "owns": ["src"], "brief": "fake-mode: provider-once\nRetry me"}],
+        )
+        self.assertEqual(self.run_cli("start", "private", "--plan", str(plan)).returncode, 0)
+        self.assertEqual(self.run_cli("wait", "private").returncode, 1)
+        task_dir = self.root / "tmp" / "pi" / "tasks" / "private"
+        manifest_before = self.manifest("private")
+        attempt = manifest_before["workers"]["w"]["attempts"][0]
+        self.assertEqual(attempt["exit_code"], 1)
+        log_path = self.root / attempt["log"]
+        log_before = log_path.read_bytes()
+        invocations_before = len(self.invocations())
+
+        def invoke(fd: int, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", "-I", str(SCRIPT), "__run", "private", "w", "1", str(fd)],
+                cwd=self.root,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                pass_fds=pass_fds,
+            )
+
+        missing = invoke(987)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("lock FD", missing.stderr)
+
+        other = self.root / "other.lock"
+        other.write_text("", encoding="utf-8")
+        fd_other = os.open(other, os.O_RDWR)
+        fcntl.flock(fd_other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            wrong = invoke(fd_other, pass_fds=(fd_other,))
+        finally:
+            fcntl.flock(fd_other, fcntl.LOCK_UN)
+            os.close(fd_other)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("does not match", wrong.stderr)
+
+        lock_path = task_dir / ".locks" / "w.lock"
+        fd_lock = os.open(lock_path, os.O_RDWR)
+        fcntl.flock(fd_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            stale = invoke(fd_lock, pass_fds=(fd_lock,))
+        finally:
+            fcntl.flock(fd_lock, fcntl.LOCK_UN)
+            os.close(fd_lock)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("stale attempt", stale.stderr)
+
+        self.assertEqual(self.manifest("private"), manifest_before)
+        self.assertEqual(log_path.read_bytes(), log_before)
+        self.assertEqual(len(self.invocations()), invocations_before)
+
+    def test_initial_git_status_preserved_in_handoff(self) -> None:
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git not available")
+        init = subprocess.run(
+            [git, "init", "-q"], cwd=self.root, capture_output=True, text=True, check=False
+        )
+        if init.returncode != 0:
+            self.skipTest("git init unavailable")
+        (self.root / ".gitignore").write_text(
+            "fakebin/\nfake-pi-state/\nhome/\ntmp/\nbrief-*\nplan-*\n", encoding="utf-8"
+        )
+        (self.root / "base.txt").write_text("base\n", encoding="utf-8")
+        plan = self.plan(
+            "gitstate",
+            [{"name": "w", "owns": ["src"], "brief": "fake-mode: success"}],
+        )
+        self.assertEqual(self.run_cli("start", "gitstate", "--plan", str(plan)).returncode, 0)
+        self.assertEqual(self.run_cli("wait", "gitstate").returncode, 0)
+        task_dir = self.root / "tmp" / "pi" / "tasks" / "gitstate"
+        initial_file = task_dir / "initial-git-status.json"
+        self.assertTrue(initial_file.is_file())
+        initial = json.loads(initial_file.read_text(encoding="utf-8"))
+        self.assertTrue(initial["available"])
+        self.assertIn("base.txt", initial["status"])
+        self.assertIn("captured_at", initial)
+
+        (self.root / "base.txt").unlink()
+        (self.root / "later.txt").write_text("later\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("report", "gitstate").returncode, 0)
+        handoff = task_dir / "handoff.md"
+        text = handoff.read_text(encoding="utf-8")
+        self.assertIn("### Initial checkout status (captured at start)", text)
+        self.assertIn("### Current checkout status (observed at report time)", text)
+        initial_section = text.split("### Initial checkout status (captured at start)", 1)[1].split(
+            "### Current checkout status", 1
+        )[0]
+        current_section = text.split("### Current checkout status (observed at report time)", 1)[1].split(
+            "### Change notes", 1
+        )[0]
+        self.assertIn("base.txt", initial_section)
+        self.assertNotIn("later.txt", initial_section)
+        self.assertIn("later.txt", current_section)
+        self.assertNotIn("base.txt", current_section)
+
+        (self.root / "later.txt").unlink()
+        self.assertEqual(self.run_cli("report", "gitstate").returncode, 0)
+        updated = handoff.read_text(encoding="utf-8")
+        initial_again = updated.split(
+            "### Initial checkout status (captured at start)", 1
+        )[1].split("### Current checkout status", 1)[0]
+        current_again = updated.split(
+            "### Current checkout status (observed at report time)", 1
+        )[1].split("### Change notes", 1)[0]
+        self.assertIn("base.txt", initial_again)
+        self.assertNotIn("later.txt", current_again)
+        self.assertEqual(
+            json.loads(initial_file.read_text(encoding="utf-8"))["status"],
+            initial["status"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

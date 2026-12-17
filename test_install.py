@@ -1,0 +1,96 @@
+"""Exercise the real launchers with an isolated home and a local Pi stand-in."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+INSTALL = Path(__file__).resolve().with_name("install.sh")
+
+
+class Installation(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.bin = self.root / ".local/bin"
+        self.share = self.root / ".local/share/pi-tools"
+        self.env = dict(os.environ, HOME=str(self.root),
+                        PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
+        self.env.pop("CODEX_THREAD_ID", None)
+        self.cli("sh", INSTALL)
+
+    def cli(self, *args, expected=0):
+        result = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True,
+                                text=True, timeout=30)
+        if result.returncode != expected:
+            for log in self.root.glob("tmp/pi/tasks/*/logs/*.log"):
+                print(log.read_text()[-1200:])
+        self.assertEqual(result.returncode, expected, (args, result.stdout, result.stderr))
+        return result.stdout
+
+    def test_upgrade(self):
+        self.cli("sh", INSTALL, expected=1)
+        (self.bin / "pi-task").unlink()
+        (self.share / "pi_task.py").unlink()
+        (self.share / "README.md").write_text("custom")
+        (self.share / "AGENTS.md").write_text("local instructions")
+        self.cli("sh", INSTALL, "--upgrade")
+        self.assertEqual((self.share / "AGENTS.md").read_text(), "local instructions")
+        self.assertEqual(next(self.share.glob("backup.*/README.md")).read_text(), "custom")
+        for name in ("task", "usage", "evidence"):
+            self.assertEqual((self.bin / f"pi-{name}").stat().st_mode & 0o777, 0o700)
+            self.cli(f"pi-{name}", "--help")
+        (self.bin / "pi-task").write_text("unrelated")
+        self.cli("sh", INSTALL, "--upgrade", expected=1)
+        self.assertEqual((self.bin / "pi-task").read_text(), "unrelated")
+
+    def test_task_accounting(self):
+        fake = self.bin / "pi"
+        fake.write_text("""#!/usr/bin/env python3
+import datetime, json, pathlib, subprocess, sys
+session = sys.argv[sys.argv.index("--session-id") + 1]
+assert session in sys.argv[-1] and "worker.md" in sys.argv[-1]
+folder = pathlib.Path.home() / ".pi/agent/sessions/fake"
+folder.mkdir(parents=True, exist_ok=True)
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+with (folder / ("sample_" + session + ".jsonl")).open("a") as f:
+    print(json.dumps(dict(type="message", timestamp=now, message=dict(role="assistant",
+        usage=dict(input=11, cacheRead=2, cacheWrite=0, output=3)))), file=f)
+subprocess.run(["pi-evidence", "run", session, "unit", "--scope", "src",
+                "--", "echo", "passed"], check=True)
+""")
+        fake.chmod(0o700)
+        (self.root / "src").mkdir()
+        (self.root / "src/example").write_text("tested")
+        rollout = self.root / "rollout.jsonl"
+        plan = dict(objective="Check CLI wiring", codex=str(rollout),
+                    workers=[dict(name="alpha", owns=["src"], brief="Test src")])
+        (self.root / "plan.json").write_text(json.dumps(plan))
+        rollout.touch()
+        self.cli("pi-task", "start", "demo", "--plan", "plan.json")
+        self.cli("pi-task", "wait", "demo")
+        self.cli("pi-task", "phase", "demo", "acceptance")
+        self.cli("pi-task", "finish", "demo")
+        manifest = json.loads((self.root / "tmp/pi/tasks/demo/manifest.json").read_text())
+        session = manifest["workers"]["alpha"]["session_id"]
+        self.cli("pi-evidence", "verify", session, "unit")
+        check = dict(task=session, label="unit", argv=["echo", "passed"], scopes=["src"],
+                     coverage={"files": ["src/example"]}, baseline=None)
+        (self.root / "checks.json").write_text(json.dumps({"schema": 1, "checks": [check]}))
+        batch = json.loads(self.cli("pi-evidence", "batch", "checks.json", "--json"))
+        self.assertEqual(batch["status"], "pass")
+        self.assertIn(session, (self.root / batch["markdown"]).read_text())
+        (self.root / "src/example").write_text("later edit")
+        self.assertIn("stale source", self.cli("pi-evidence", "verify", session, "unit", expected=1))
+        stale = json.loads(self.cli("pi-evidence", "batch", "checks.json", "--json", expected=1))
+        self.assertEqual(stale["status"], "fail")
+        with rollout.open("w") as f:
+            for stamp, count in [("2020-01-01T00:00:00Z", 1), (manifest["started_at"], 9)]:
+                usage = dict(input_tokens=count, cached_input_tokens=0, output_tokens=count)
+                payload = dict(type="token_count", info=dict(total_token_usage=usage))
+                print(json.dumps(dict(type="event_msg", timestamp=stamp, payload=payload)), file=f)
+        report = json.loads(self.cli("pi-usage", "--task", "demo", "--by-phase"))
+        self.assertEqual(report["pi"]["totals"]["input_tokens"], 11)
+        self.assertEqual(report["codex"]["totals"]["uncached_input_tokens"], 8)
