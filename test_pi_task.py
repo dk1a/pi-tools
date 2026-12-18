@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -84,6 +85,12 @@ if mode == "barrier":
     else:
         finish("barrier timeout", 2, err=True)
     finish("fake pi barrier done " + sid)
+if mode == "permission-once" and count == 1:
+    finish("Error: EPERM: operation not permitted, mkdir '/home/u/.pi/agent/trust.json.lock'", 1, err=True)
+if mode == "permission-once":
+    finish("startup retry success")
+if mode == "project-error":
+    finish("Error: EACCES: permission denied, open '/project/tests/trust.json.lock'", 1, err=True)
 if mode == "provider-once":
     if count == 1:
         finish("Provider error: 503 upstream unavailable", 1, err=True)
@@ -116,6 +123,8 @@ class PiTaskTests(unittest.TestCase):
         script.write_text(FAKE_PI.format(python=sys.executable), encoding="utf-8")
         script.chmod(0o755)
         self.env = os.environ.copy()
+        self.env.pop("PI_CODING_AGENT_DIR", None)
+        self.env.pop("PI_CODING_AGENT_SESSION_DIR", None)
         self.env.update({
             "HOME": str(self.home),
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
@@ -589,6 +598,41 @@ class PiTaskTests(unittest.TestCase):
         self.assertNotEqual(again.returncode, 0)
         self.assertIn("already exists", again.stderr)
 
+    def test_concurrent_starts_serialize_writer_checks(self) -> None:
+        plan = self.plan("race", [{"name": "a", "owns": ["src"], "brief": "fake-mode: barrier"}])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda name: self.run_cli("start", name, "--plan", str(plan)),
+                                    ["left", "right"]))
+        self.assertEqual(sorted(r.returncode for r in results), [0, 1])
+        self.wait_for_invocations(1)
+        self.assertEqual(len(self.invocations()), 1)
+        (self.state / "started-release").touch()
+        self.task_cli("wait", "left" if results[0].returncode == 0 else "right")
+
+    def test_cross_batch_writer_conflict(self) -> None:
+        first = self.plan("first", [{"name": "one", "owns": ["src"],
+                                    "brief": "fake-mode: sleep\nfake-sleep: 1.5"}])
+        second = self.plan("second", [{"name": "two", "owns": ["src/file"],
+                                      "brief": "fake-mode: success"}])
+        retry = self.plan("retry", [{"name": "r", "owns": ["src"], "brief": "fake-mode: provider-once"}])
+        self.task_cli("start", "retry", "--plan", str(retry))
+        self.task_cli("wait", "retry", expected=1)
+        self.task_cli("start", "first", "--plan", str(first))
+        brief = self.brief("retry", "fake-mode: success")
+        for command in [("resume", "retry"), ("followup", "retry", "r", "--brief", str(brief))]:
+            self.assertIn("pi-task status first", self.run_cli(*command).stderr)
+        conflict = self.run_cli("start", "second", "--plan", str(second))
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("pi-task status first", conflict.stderr)
+        self.assertFalse((self.root / "tmp/pi/tasks/second").exists())
+        for name, path, review in [("other", "src2", False), ("review", "src", True)]:
+            plan = self.plan(name, [{"name": "w", "owns": [path], "read_only": review,
+                                     "brief": "fake-mode: success"}])
+            self.task_cli("start", name, "--plan", str(plan))
+        self.task_cli("wait", "first")
+        self.task_cli("start", "second", "--plan", str(second))
+        self.task_cli("wait", "second")
+
     def test_followup_lock_unique_logs_and_stable_session_id(self) -> None:
         sleep_plan = self.plan(
             "locks",
@@ -721,16 +765,98 @@ class PiTaskTests(unittest.TestCase):
             "start", "missing-pi", "--plan", str(missing_plan),
             env_extra={"PATH": str(self.root / "emptybin")},
         )
-        self.assertEqual(missing_start.returncode, 0, missing_start.stderr)
-        missing = self.run_cli("wait", "missing-pi")
-        self.assertEqual(missing.returncode, 1)
-        self.assertIn("worker w: failed", missing.stdout)
-        manifest = self.manifest("missing-pi")
-        attempt = manifest["workers"]["w"]["attempts"][0]
-        self.assertEqual(attempt["exit_code"], 127)
-        self.assertIn("failed to launch pi", (self.root / attempt["log"]).read_text())
-        self.assertEqual(self.run_cli("resume", "missing-pi").returncode, 0)
-        self.assertEqual(self.run_cli("wait", "missing-pi").returncode, 0)
+        self.assertEqual(missing_start.returncode, 1, missing_start.stderr)
+        self.assertIn("preflight", missing_start.stderr)
+        self.assertIn("PATH", missing_start.stderr)
+        self.assertFalse((self.root / "tmp/pi/tasks/missing-pi").exists())
+
+    def test_preflight_permission_denied_before_dispatch(self) -> None:
+        import pi_task
+
+        plan = self.plan("denied", [dict(name="w", owns=["src"], brief="fake-mode: success")])
+        tasks = pi_task._tasks_dir(self.root, create=True)
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        sessions = agent / "sessions"
+        sessions.mkdir()
+        mkdir = os.mkdir
+        for blocked in (agent, sessions, tasks):
+            def deny_probe(path, *args, **kwargs):
+                if Path(path).parent == blocked:
+                    raise PermissionError(1, "Operation not permitted")
+                return mkdir(path, *args, **kwargs)
+
+            with self.subTest(blocked=blocked), mock.patch.dict(os.environ, self.env, clear=True), \
+                    mock.patch("os.mkdir", side_effect=deny_probe), mock.patch.object(pi_task, "_schedule") as launch:
+                with self.assertRaisesRegex(pi_task.TaskError, "Operation not permitted"):
+                    pi_task._cmd_start(self.root, "denied", str(plan))
+                launch.assert_not_called()
+                self.assertFalse((tasks / "denied").exists())
+                self.assertFalse(list(self.root.rglob(".pi-task-probe-*")))
+
+    def test_preflight_blocks_batch_and_cleans_probes(self) -> None:
+        plan = self.plan("batch", [dict(name=n, owns=[n], brief="fake-mode: success")
+                                   for n in ("one", "two")])
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        blocked = self.root / "file"
+        blocked.touch()
+        for key, label in [("PI_CODING_AGENT_DIR", "state"),
+                           ("PI_CODING_AGENT_SESSION_DIR", "session")]:
+            result = self.run_cli("start", "batch", "--plan", str(plan),
+                                  env_extra={key: str(blocked)})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(label, result.stderr)
+            self.assertIn("0 workers launched", result.stderr)
+        (self.root / ".pi").mkdir()
+        (self.root / ".pi/settings.json").write_text('{"sessionDir":"file"}')
+        self.assertIn("session", self.task_cli("start", "batch", "--plan", str(plan), expected=1))
+        self.assertFalse((self.root / "tmp/pi/tasks/batch").exists())
+        self.assertEqual(self.invocations(), [])
+        self.assertEqual(list(agent.iterdir()), [])
+        self.env["PI_CODING_AGENT_SESSION_DIR"] = str(self.root / "missing/sessions")
+        self.task_cli("start", "batch", "--plan", str(plan))
+        self.task_cli("wait", "batch")
+        self.assertFalse((self.root / "missing").exists())
+
+    def test_startup_permission_recovery_and_preflight_preserve_attempts(self) -> None:
+        plan = self.plan("startup", [dict(name="w", owns=["src"], brief="fake-mode: permission-once")])
+        self.task_cli("start", "startup", "--plan", str(plan))
+        for cmd in ("wait", "status", "report"):
+            output = self.task_cli(cmd, "startup", expected=int(cmd == "wait"))
+            self.assertIn("startup_permission_failure", output)
+            self.assertIn("resume", output)
+        before = self.manifest("startup")
+        brief = self.brief("again", "fake-mode: success")
+        for args in [("resume", "startup"), ("followup", "startup", "w", "--brief", str(brief))]:
+            result = self.run_cli(*args, env_extra={"PI_CODING_AGENT_DIR": str(brief)})
+            self.assertIn("preflight", result.stderr)
+            self.assertEqual(self.manifest("startup"), before)
+        self.task_cli("resume", "startup")
+        self.task_cli("wait", "startup")
+        self.assertEqual(len(self.invocations()), 2)
+        self.assertEqual(len({r["session_id"] for r in self.invocations()}), 1)
+
+    def test_project_permission_error_is_not_startup_failure(self) -> None:
+        plan = self.plan("project", [dict(name="w", owns=["src"], brief="fake-mode: project-error")])
+        self.task_cli("start", "project", "--plan", str(plan))
+        self.assertIn("worker w: failed", self.task_cli("wait", "project", expected=1))
+
+    def test_unlaunchable_pi_after_preflight(self) -> None:
+        plan = self.plan("broken", [dict(name="w", owns=["src"], brief="fake-mode: success")])
+        executable = self.bin / "pi"
+        fallback = self.root / "fallback"
+        fallback.mkdir()
+        shutil.copy2(executable, fallback / "pi")
+        self.env["PATH"] = os.pathsep.join([str(self.bin), str(fallback)])
+        original = executable.read_text()
+        executable.write_text("#!/missing-interpreter-for-pi-task-test\n")
+        self.task_cli("start", "broken", "--plan", str(plan))
+        self.assertIn("startup_failure", self.task_cli("wait", "broken", expected=1))
+        self.assertEqual(self.invocations(), [])
+        executable.write_text(original)
+        self.task_cli("resume", "broken")
+        self.task_cli("wait", "broken")
 
     def test_killed_runner_and_stale_interruption_detection(self) -> None:
         plan = self.plan(

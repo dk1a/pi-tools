@@ -275,6 +275,17 @@ def _resolve_pi_session(home: Path, session_id: str) -> list[Path]:
 
 
 _CODEX_TIMED_NAME = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(?P<id>.+)\.jsonl$")
+_ROLLOUT_SUFFIX = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+def _rollout_suffix(path: Path, thread_id: str) -> str:
+    timed = _CODEX_TIMED_NAME.match(path.name)
+    if timed:
+        prefix = thread_id + "_"
+        identifier = timed.group("id")
+        if identifier.startswith(prefix) and _ROLLOUT_SUFFIX.fullmatch(identifier[len(prefix):]):
+            return identifier[len(prefix):].lower()
+    return ""
 
 
 def _resolve_codex_session(home: Path, thread_id: str) -> list[Path]:
@@ -286,7 +297,7 @@ def _resolve_codex_session(home: Path, thread_id: str) -> list[Path]:
             continue
         timed = _CODEX_TIMED_NAME.match(name)
         if timed is not None:
-            matched = timed.group("id") == thread_id
+            matched = timed.group("id") == thread_id or bool(_rollout_suffix(path, thread_id))
         else:
             exact = "rollout-" + thread_id + ".jsonl"
             suffix = "-" + thread_id + ".jsonl"
@@ -296,12 +307,27 @@ def _resolve_codex_session(home: Path, thread_id: str) -> list[Path]:
     return sorted(matches)
 
 
-def _scan_codex(path: str | Path, start: datetime, end: datetime) -> tuple[list[tuple[datetime, tuple[int, int, int]]], bool, bool]:
+def _scan_codex(
+    path: str | Path, start: datetime, end: datetime, *, resumed_thread: str | None = None,
+) -> tuple[list[tuple[datetime, tuple[int, int, int]]], bool, bool]:
     previous = None
     baseline_seen = False
     missing_baseline = False
     events: list[tuple[datetime, tuple[int, int, int]]] = []
     for record, timestamp, where in _iter_jsonl(str(path), "Codex"):
+        # A resumed rollout starts fresh counters. Only infer zero when
+        # its own session metadata confirms creation within the window.
+        if resumed_thread and previous is None and record.get("type") == "session_meta":
+            meta = _obj(record.get("payload"), where, "payload")
+            if meta.get("id") != resumed_thread:
+                raise UsageError("resumed rollout thread ID mismatch")
+            if meta.get("timestamp"):
+                created = _parse_ts(meta["timestamp"], where)
+                if created >= end:
+                    return [], True, False
+                if created >= start:
+                    previous = (0, 0, 0, 0)
+                    baseline_seen = True
         if record.get("type") != "event_msg":
             continue
         payload = _obj(record.get("payload"), where, "payload")
@@ -709,7 +735,7 @@ def _build_worker_section(
     attempt_defs = worker["attempts"]
     matches = _resolve_pi_session(home, session_id)
     worker_status = "ok"
-    resolved_path: Path | None = None
+    resolved_paths: list[Path] = []
     candidates: list[str] | None = None
     if len(matches) == 0:
         worker_status = "missing_session"
@@ -808,31 +834,34 @@ def _build_pi_section(
     return pi_section, pi_entries_in_task
 
 
-def _process_codex_path(
+def _process_codex_paths(
     codex: dict[str, object],
-    path: Path,
+    paths: list[Path],
     start: datetime,
     effective_end: datetime,
     diags: list[dict[str, str]],
     source_owners: dict[Path, str],
 ) -> tuple[list[tuple[datetime, tuple[int, int, int]]], bool, str]:
-    codex["path"] = str(path)
-    source_owners[path] = "codex"
-    events, baseline_seen, missing_baseline = _scan_codex(path, start, effective_end)
-    if not baseline_seen or missing_baseline:
-        _diag(diags, "error", "codex_missing_baseline", "no Codex token counter before task start")
-        return events, False, "missing_baseline"
+    events = []
+    if len(paths) == 1:
+        codex["path"] = str(paths[0])
+    else:
+        codex["paths"] = [str(path) for path in paths]
+    thread = codex["thread_id"] if codex["resolved_from"] == "thread_id" else None
+    for path in paths:
+        source_owners[path] = "codex"
+        resumed = thread if thread and _rollout_suffix(path, thread) else None
+        rows, baseline_seen, missing_baseline = _scan_codex(
+            path, start, effective_end, resumed_thread=resumed)
+        if not baseline_seen or missing_baseline:
+            _diag(diags, "error", "codex_missing_baseline", f"no Codex token counter before task start in {path}")
+            return [], False, "missing_baseline"
+        events.extend(rows)
+    events.sort(key=lambda item: item[0])
+    codex.update(_codex_stats(events))
     if not events:
-        codex.update({
-            "events": 0,
-            "totals": _codex_delta_dict((0, 0, 0)),
-            "first_delta": None,
-            "subsequent_delta": None,
-        })
         _diag(diags, "warning", "codex_no_usage", "no Codex token events within task window")
         return events, True, "empty"
-    stats = _codex_stats(events)
-    codex.update(stats)
     return events, True, "ok"
 
 
@@ -858,7 +887,7 @@ def _build_codex_section(
         "first_delta": None,
         "subsequent_delta": None,
     }
-    resolved_path: Path | None = None
+    resolved_paths: list[Path] = []
     status = "missing_reference"
     if cli_codex or codex_path_raw:
         raw = cli_codex or codex_path_raw
@@ -869,7 +898,7 @@ def _build_codex_section(
             path = root / path
         path = path.resolve()
         if path.is_file():
-            resolved_path = path
+            resolved_paths = [path]
         else:
             status = "missing_file"
             codex["path"] = str(path)
@@ -877,8 +906,11 @@ def _build_codex_section(
     elif thread_id:
         codex["resolved_from"] = "thread_id"
         matches = _resolve_codex_session(home, thread_id)
-        if len(matches) == 1:
-            resolved_path = matches[0].resolve()
+        suffixes = {_rollout_suffix(path, thread_id) for path in matches}
+        # Different names may still point to the same underlying file.
+        sources = {(stat.st_dev, stat.st_ino) for stat in (path.stat() for path in matches)}
+        if matches and len(suffixes) == len(sources) == len(matches):
+            resolved_paths = [path.resolve() for path in matches]
         elif len(matches) == 0:
             status = "missing_file"
             _diag(diags, "error", "codex_missing_file", f"no Codex rollout matches thread id {thread_id!r}")
@@ -891,9 +923,9 @@ def _build_codex_section(
 
     events: list[tuple[datetime, tuple[int, int, int]]] = []
     available = False
-    if resolved_path is not None:
-        events, available, status = _process_codex_path(
-            codex, resolved_path, start, effective_end, diags, source_owners
+    if resolved_paths:
+        events, available, status = _process_codex_paths(
+            codex, resolved_paths, start, effective_end, diags, source_owners
         )
     codex["status"] = status
     return codex, events, available

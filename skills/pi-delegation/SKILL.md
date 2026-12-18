@@ -44,7 +44,10 @@ work. Follow the README's “Coordinate a batch with pi-task” example.
   suites, totals and explicit baselines. For reproducible fixes see “Prove
   a regression test catches a bug”. Use each generated session ID as its
   evidence ID.
-- Run `pi-task start NAME --plan FILE` with a new batch name.
+- After an interruption, inspect unfinished manifests under `tmp/pi/tasks/`
+  and run `pi-task status NAME` before dispatch. Recover existing work even
+  if the new plan uses different names. Detached workers may still be live.
+- Run `pi-task start NAME --plan FILE` with a new batch name for new work.
 
 For a one-off direct call see “Dispatch a single worker”. Use the same
 unique ID in command and brief, reference the installed worker guide when
@@ -58,8 +61,16 @@ integration and Codex takeover (`takeover`). Dispatch starts automatically.
 Do independent work or block on `pi-task wait NAME`. Use `pi-task status NAME`
 for decisions. Confirm process ownership and a stall before interrupting.
 
-After interruption or provider failure, confirm exit, reconcile possible
-effects, back off as appropriate and inspect **all** retry targets before
+If automatic preflight blocks dispatch, fix the reported path or executable.
+For a sandbox denial, request only the access needed for the reviewed
+command and retry that command if approved. Never elevate automatically
+or approve a wrapper for future use.
+
+If workers launched, inspect status and logs first. For
+`startup_permission_failure` check Pi state and session permissions. For
+`startup_failure` check Pi, its interpreter and PATH. Use provider backoff
+for `provider_failure`. Confirm exit, reconcile possible effects and
+inspect **all** retry targets before
 `pi-task resume NAME`. Preserve checkout and session. Never use `--continue`
 or prompt a session concurrently. Start fresh for unrelated work.
 
@@ -80,7 +91,9 @@ verification and risks in the marked sections of
    Inspect both regression runs. Differential tests need an independent
    reference, observed counts and detection of a deliberate mismatch.
 3. Review critical diffs, regressions, shared invariants, callers and failure
-   paths. A complete review can still find blocking defects. Raise material
+   paths. Probe boundary cases beyond the worker's tests, including unequal
+   inputs and impossible persisted states where relevant. Check added
+   complexity against the requested behavior. Raise material
    unresolved choices with the user. Require exit zero and a complete
    worker report before `pi-task decide NAME WORKER accepted --reason TEXT`.
    Writers also need current verification. Use `--ack-review` only for

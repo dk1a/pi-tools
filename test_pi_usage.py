@@ -542,6 +542,51 @@ class TaskUsageCliTest(unittest.TestCase):
         self.assertTrue(result.stderr.strip())
         return result.stderr
 
+    def test_resumed_thread_uses_independent_counters_and_phase_times(self) -> None:
+        self.write_manifest(manifest_doc({}, phases=[
+            {"name": "dispatch", "started_at": T_START},
+            {"name": "integration", "started_at": "2026-12-17T09:00:00Z"},
+        ]))
+        original = self.codex_session("thread-one", [
+            codex_row("2026-12-17T08:20:00Z", 100, 80, 10),
+            codex_row(T_START, 120, 90, 15),
+        ])
+        suffix = "_01a28829-32b8-7a10-9014-c201529c6890"
+        self.codex_session("thread-one" + suffix, [
+            {"timestamp": "2026-12-17T08:59:00Z", "type": "session_meta",
+             "payload": {"id": "thread-one", "timestamp": "2026-12-17T08:59:00Z"}},
+            codex_row("2026-12-17T09:00:00Z", 8, 2, 3),
+            codex_row("2026-12-17T09:30:00Z", 10, 3, 4),
+            codex_row(T_END, 99, 5, 7),
+        ])
+        self.codex_session("thread-one_other", ["not json"])
+        args = ["--task", TASK, "--by-phase"]
+        result = self.ok(args)
+        self.assertTrue(result["complete"], result["diagnostics"])
+        self.assertEqual(result["codex"]["totals"], {
+            "uncached_input_tokens": 17, "cached_input_tokens": 13, "output_tokens": 9})
+        self.assertEqual([p["codex"]["events"] for p in result["phases"]], [1, 2])
+        self.assertEqual(self.ok(args + ["--codex", str(original)])["codex"]["events"], 1)
+        self.codex_session("thread-one" + suffix, [], subdir="duplicate")
+        self.assertEqual(self.ok(args)["codex"]["status"], "ambiguous")
+
+    def test_resumed_alias_cannot_double_count_original(self) -> None:
+        self.write_manifest(manifest_doc({}))
+        original = self.codex_session("thread-one", [
+            codex_row("2026-12-17T08:20:00Z", 100, 80, 10),
+            codex_row(T_START, 120, 90, 15),
+        ])
+        alias = original.with_name(original.stem + "_01a28829-32b8-7a10-9014-c201529c6890.jsonl")
+        alias.symlink_to(original)
+        self.assertEqual(self.ok(["--task", TASK])["codex"]["status"], "ambiguous")
+
+    def test_resumed_only_requires_baseline_for_existing_session(self) -> None:
+        self.write_manifest(manifest_doc({}))
+        self.codex_session("thread-one_01a28829-32b8-7a10-9014-c201529c6890", [
+            codex_row(T_START, 10, 0, 5)])
+        result = self.ok(["--task", TASK])
+        self.assertEqual(result["codex"]["status"], "missing_baseline")
+
     def test_task_happy_path_workers_attempts_phases_and_takeover(self) -> None:
         thread_id = "thread-one"
         codex_rows = [

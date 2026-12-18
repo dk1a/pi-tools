@@ -23,10 +23,12 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -239,7 +241,11 @@ def _state_lock(task_dir: Path) -> Iterator[None]:
     path = task_dir / ".state.lock"
     if path.is_symlink():
         raise TaskError(f"symlink lock path not allowed: {path}")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        raise TaskError(f"cannot open task storage lock {path}: {exc.strerror}. "
+                        "Check task storage permissions.", code=1) from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -612,6 +618,21 @@ def _log_tail(root: Path, log_rel: object, limit: int = 65536) -> str:
         return ""
 
 
+def _pi_permission_error(log_text: str) -> bool:
+    # An arbitrary EPERM in a project's test output is not a Pi startup error.
+    match = re.search(
+        r"""(?m)^Error: (?:EPERM|EACCES): [^\n]*?, (?:mkdir|open) ['"](.+)['"]$""",
+        log_text,
+    )
+    if not match:
+        return False
+    path = match.group(1)
+    if re.search(r"/\.pi/agent/(?:trust\.json(?:\.lock)?|sessions(?:/.*)?)$", path):
+        return True
+    # A custom agent directory lacks the default prefix. Require Pi's stack.
+    return path.endswith("/trust.json.lock") and "@earendil-works/pi-coding-agent/" in log_text
+
+
 def _classify_attempt(root: Path, attempt: dict[str, Any] | None) -> tuple[str, str | None, int | None]:
     if attempt is None:
         return "pending", None, None
@@ -627,8 +648,13 @@ def _classify_attempt(root: Path, attempt: dict[str, Any] | None) -> tuple[str, 
     if exit_code < 0 or 128 <= exit_code <= 159:
         return "interrupted", "process was interrupted", exit_code
     log_text = _log_tail(root, attempt.get("log"))
+    if exit_code == 127 and re.search(r"(?m)^\[pi-task\] failed to launch (?:pi|runner):", log_text):
+        return "startup_failure", "check Pi, its interpreter and PATH before resume", exit_code
+    if _pi_permission_error(log_text):
+        return ("startup_permission_failure",
+                "check Pi state and session permissions before resume", exit_code)
     if PROVIDER_RE.search(log_text):
-        return "provider_failure", "provider failure detected in log", exit_code
+        return "provider_failure", "check provider availability and back off before resume", exit_code
     return "failed", None, exit_code
 
 
@@ -1080,7 +1106,13 @@ def _run_worker(root: Path, name: str, worker: str, attempt_no: int, lock_fd: in
             f"kind={spec.get('kind')} session_id={session_id}\n"
             f"[pi-task] started_at={_now()}\n"
         )
-        cmd = ["pi", "-p", "--model", MODEL, "--session-id", session_id]
+        # Supplying an explicit path stops exec from falling through to a
+        # different Pi installation if the first has a missing interpreter.
+        executable = shutil.which("pi")
+        if not executable:
+            write_log("[pi-task] failed to launch pi: no executable on PATH\n")
+            return 0
+        cmd = [os.path.abspath(executable), "-p", "--model", MODEL, "--session-id", session_id]
         if bool(spec.get("read_only")):
             cmd.extend(["--no-extensions", "--tools", "read,grep,find,ls"])
         cmd.extend(["--", prompt])
@@ -1142,6 +1174,102 @@ def _run_worker(root: Path, name: str, worker: str, attempt_no: int, lock_fd: in
     return 0
 
 
+def _pi_path(root: Path, value: str) -> Path:
+    if "\x00" in value:
+        raise TaskError("startup preflight failed: invalid Pi directory. 0 workers launched.", code=1)
+    if value == "~" or value.startswith("~/"):
+        return Path(value).expanduser()
+    return root / value
+
+
+def _session_dir(root: Path, agent: Path) -> Path:
+    override = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+    if override:
+        return _pi_path(root, override)
+    for settings in (root / ".pi/settings.json", agent / "settings.json"):
+        if settings.is_symlink() or not settings.is_file():
+            continue
+        try:
+            data = json.loads(settings.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # Leave settings validation to Pi.
+        location = data.get("sessionDir") if isinstance(data, dict) else None
+        if isinstance(location, str) and location:
+            return _pi_path(root, location)
+    # Pi groups default sessions by the absolute working directory.
+    key = re.sub(r"[/\\:]", "-", str(root).lstrip("/"))
+    return agent / "sessions" / f"--{key}--"
+
+
+def _probe_storage(directory: Path, label: str, *, need_directory: bool = False) -> None:
+    # For a fresh home, exercise mkdir in the nearest existing parent.
+    # Never create Pi's real lock or leave empty session directories behind.
+    parent = directory
+    try:
+        while True:
+            try:
+                mode = parent.stat().st_mode
+                break
+            except FileNotFoundError:
+                if parent.is_symlink() or parent == parent.parent:
+                    raise
+                parent = parent.parent
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(parent))
+        if need_directory or parent != directory:
+            with tempfile.TemporaryDirectory(prefix=".pi-task-probe-", dir=parent) as probe:
+                if not need_directory:
+                    (Path(probe) / "test").write_bytes(b"x")
+        else:
+            with tempfile.NamedTemporaryFile(prefix=".pi-task-probe-", dir=parent) as handle:
+                handle.write(b"x")
+    except OSError as exc:
+        raise TaskError(
+            f"startup preflight failed for {label} at {directory}: {exc.strerror}. "
+            "Check the path and write permissions, then retry this command. "
+            "0 workers launched.", code=1) from exc
+
+
+def _preflight(root: Path, storage: Path, *, existing: bool = False) -> None:
+    if shutil.which("pi") is None:
+        raise TaskError("startup preflight failed: no executable pi on PATH. "
+                        "Check PATH and retry this command. 0 workers launched.", code=1)
+    agent = _pi_path(root, os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")
+    _probe_storage(agent, "Pi state", need_directory=True)
+    _probe_storage(_session_dir(root, agent), "Pi sessions")
+    _probe_storage(storage, "task storage", need_directory=not existing)
+    if existing:
+        for name in (".locks", "briefs", "runs", "logs"):
+            folder = _child_dir(storage, name, create=False)
+            _probe_storage(folder, "task storage")
+
+
+def _check_competing_writers(tasks: Path, name: str, workers: list[dict]) -> None:
+    """Called under the checkout dispatch lock. Worker locks survive launcher exit."""
+    requested = [path for worker in workers if not worker.get("read_only")
+                 for path in worker["owns"]]
+    if not requested:
+        return
+    for other in tasks.iterdir():
+        if other.name == name or other.is_symlink() or not other.is_dir():
+            continue
+        locks = other / ".locks"
+        if locks.is_symlink() or not locks.is_dir():
+            continue
+        running = {path.stem for path in locks.glob("*.lock")
+                   if not path.is_symlink() and path.is_file() and _lock_held(path)}
+        if not running:
+            continue
+        for worker in _load_plan_snapshot(other)["workers"]:
+            if worker["name"] not in running or worker.get("read_only"):
+                continue
+            for owned in worker["owns"]:
+                if any(_paths_overlap(owned, path) for path in requested):
+                    raise TaskError(
+                        f"writer {worker['name']} in task {other.name} owns {owned!r}. "
+                        f"Inspect pi-task status {other.name} before dispatch", code=1)
+
+
 def _cmd_start(root: Path, name: str, plan_path: str) -> int:
     name = _validate_name(name, "task")
     plan = _load_plan(root, plan_path)
@@ -1157,6 +1285,11 @@ def _cmd_start(root: Path, name: str, plan_path: str) -> int:
             evidence.expand_batch_checks(checks)
         except evidence.EvidenceError as exc:
             raise TaskError(f"invalid worker checks: {exc}") from exc
+    tasks = _tasks_dir(root, create=False)
+    if (tasks / name).exists():
+        raise TaskError(f"task already exists: {name}")
+    _check_competing_writers(tasks, name, plan["workers"])
+    _preflight(root, tasks)
     task_dir = _task_dir(root, name, create=True)
     _ensure_layout(task_dir)
     started = _now()
@@ -1513,6 +1646,9 @@ def _cmd_followup(root: Path, name: str, worker: str, brief_path: str) -> int:
         raise TaskError(f"cannot read brief file: {exc}") from exc
     if not brief.strip():
         raise TaskError("follow-up brief must be non-empty")
+    workers = _load_plan_snapshot(task_dir)["workers"]
+    _check_competing_writers(task_dir.parent, name, [w for w in workers if w["name"] == worker])
+    _preflight(root, task_dir, existing=True)
     ok, result = _schedule(root, task_dir, worker, "followup", followup_brief=brief)
     if not ok:
         raise TaskError(str(result), code=1)
@@ -1531,12 +1667,17 @@ def _cmd_resume(root: Path, name: str) -> int:
         raise TaskError("task is finished", code=1)
     targets = [
         item for item in snapshot["workers"]
-        if item["status"] in ("interrupted", "failed", "provider_failure", "pending")
+        if item["status"] in ("interrupted", "failed", "provider_failure", "pending",
+                              "startup_failure", "startup_permission_failure")
     ]
     if not targets:
         print(f"resume {name}: nothing to resume")
         return 0
     task_dir = snapshot["task_dir"]
+    names = {item["name"] for item in targets}
+    workers = _load_plan_snapshot(task_dir)["workers"]
+    _check_competing_writers(task_dir.parent, name, [w for w in workers if w["name"] in names])
+    _preflight(root, task_dir, existing=True)
     failures = 0
     resumed = 0
     for item in targets:
@@ -1645,8 +1786,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         root = Path.cwd().resolve(strict=True)
-        if args.command == "start":
-            return _cmd_start(root, args.name, args.plan)
+        if args.command in ("start", "resume", "followup"):
+            # Serialize preflight through launch, never the detached work.
+            with _state_lock(_tasks_dir(root, create=args.command == "start")):
+                if args.command == "start":
+                    return _cmd_start(root, args.name, args.plan)
+                if args.command == "followup":
+                    return _cmd_followup(root, args.name, args.worker, args.brief)
+                return _cmd_resume(root, args.name)
         if args.command == "status":
             return _cmd_status(root, args.name)
         if args.command == "wait":
@@ -1657,10 +1804,6 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_decide(root, args.name, args.worker, args.decision, args.reason, args.ack_review)
         if args.command == "report":
             return _cmd_report(root, args.name)
-        if args.command == "followup":
-            return _cmd_followup(root, args.name, args.worker, args.brief)
-        if args.command == "resume":
-            return _cmd_resume(root, args.name)
         if args.command == "phase":
             return _cmd_phase(root, args.name, args.phase)
         if args.command == "finish":

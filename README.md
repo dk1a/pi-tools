@@ -151,21 +151,51 @@ pi-usage --task fix-42 --by-phase
 Each worker receives a distinct session ID, also used as its pi-evidence
 task ID. Plans without `checks` still support manual verification.
 Ownership paths must be disjoint, project-relative and free of symlinks.
-Validation at launch helps coordinate writers. It cannot restrict file
-access or detect competing plans. Review the plan, permissions and
+In the same checkout, `start`, `resume` and `followup` check requested writer
+paths against other batches' running writers under a shared dispatch lock.
+A conflict stops dispatch and names the existing task. Disjoint batches
+and read-only reviews can run concurrently. This check uses declared
+paths and live worker locks. It cannot enforce file access or detect
+duplicate work after workers exit. Review the plan, permissions and
 underlying commands before dispatch. Workers inherit the launcher's
 permissions. Read-only workers use Pi's tool allowlist.
 
+### Automatic startup checks and recovery
+
+Before launching workers, `start`, `resume` and `followup` run one local
+preflight per dispatch. It checks for an executable `pi` on PATH and
+creates temporary directories or files to test Pi state, session and task
+storage. Probes are removed immediately. For missing directories the
+probe uses the nearest existing parent. Pi state defaults to `~/.pi/agent`.
+The checks respect `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`
+and `sessionDir` in regular project or user settings files.
+
+A failed preflight launches zero workers and records no new attempts.
+Correct the reported path or permissions and retry the same command.
+Preflight never elevates privileges, calls a model or tests credentials
+or network connectivity. A successful check cannot guarantee startup.
+
 Workers run detached. `wait` has no timeout and succeeds when all workers
 exit zero. Review the actual work separately. After a coordinator restart,
-run `status` or `wait` from the same root. After confirming a failed
-provider has recovered, `pi-task resume fix-42` dispatches pending workers
-and retries failed or interrupted attempts. It preserves session IDs and
-previous briefs and logs. Never prompt the same worker independently.
-Local advisory locks protect participating processes. Provider failure
-classification uses nonzero exits and log-tail patterns. A lost runner
-with a released worker lock is recorded as interrupted with synthetic
-exit 130. `finish` closes the task to further dispatch.
+inspect `tmp/pi/tasks/*/manifest.json` for unfinished work and run
+`pi-task status NAME` from the same root before starting another batch.
+
+Use `status`, `wait` or `report` to inspect failures and the attempt log.
+Classification uses exit codes and log patterns.
+
+| Status | Recovery |
+| --- | --- |
+| `startup_permission_failure` | Check Pi trust lock and session storage permissions in the launch environment. |
+| `startup_failure` | Check the launcher, its interpreter and PATH. |
+| `provider_failure` | Check credentials or service availability and back off before retrying. |
+| `interrupted` | Confirm exit and check for partial work. A lost runner with a released lock gets exit 130. |
+| `failed` | Inspect the log for other failures, including project command errors. |
+
+After correcting the cause, inspect **all** retry targets before using
+`pi-task resume NAME`. It dispatches pending workers and retries failed or
+interrupted attempts with the original session IDs, preserving briefs
+and logs. Never prompt the same worker independently. Local advisory locks
+protect participating processes. `finish` closes the task to further dispatch.
 
 State lives in `tmp/pi/tasks/fix-42/`. The manifest records timestamps,
 phases, IDs, log paths and exits. `report` regenerates `handoff.md`
@@ -520,7 +550,19 @@ the Codex thread ID captured from CODEX_THREAD_ID. Alternatively set
 `"codex": "/path/to/rollout.jsonl"` in the plan or override it with
 `--codex PATH`. Lookup uses filenames under ~/.pi/agent/sessions and
 ~/.codex/sessions. Missing or ambiguous matches are reported. Use only
-trusted manifests. One Codex rollout is measured per invocation.
+trusted manifests. An explicit path measures one rollout.
+
+Thread lookup combines the original rollout and timestamped
+`<thread_id>_<uuid>.jsonl` continuations. Each has independent counters.
+A continuation created during the task starts at zero when its session
+metadata confirms the thread and creation time. Earlier rollouts need a
+pre-task counter. Duplicate rollout IDs remain ambiguous. Multiple files
+appear in `codex.paths` with `codex.path` set to null.
+
+For comparisons, task windows exclude planning before dispatch and work
+after finish. Overlapping tasks on one thread count shared events twice
+if you sum their reports. Count each event once and account separately
+for Codex subagents, which have their own thread IDs.
 
 Record boundaries explicitly with `pi-task phase NAME PHASE`. Start
 records dispatch. Mark supervision, acceptance, integration and takeover

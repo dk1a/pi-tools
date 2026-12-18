@@ -19,6 +19,8 @@ class Installation(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.root),
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
         self.env.pop("CODEX_THREAD_ID", None)
+        self.env.pop("PI_CODING_AGENT_DIR", None)
+        self.env.pop("PI_CODING_AGENT_SESSION_DIR", None)
         self.cli("sh", INSTALL)
 
     def cli(self, *args, expected=0):
