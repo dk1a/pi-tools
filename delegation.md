@@ -15,6 +15,10 @@ responsibility for correctness and ask the user about material ambiguities.
   for corrections and a fresh one for unrelated work.
 - Independently verify expected labels, commands, coverage, source and
   diagnostics with pi-evidence. Inspect flagged lines and relevant diffs.
+  For linked tasks, declare writer checks in the plan before dispatch.
+  After wait, run `pi-task verify NAME`, inspect the report and record
+  `pi-task decide NAME WORKER accepted|changes_requested --reason TEXT`.
+  Recheck after every follow-up. Process completion alone proves no claim.
   Require an independent reference and deliberate mismatch for differential
   tests. Rerun affected checks and run combined checks once work settles.
   Report commands, exits, totals, warnings, gaps and evidence paths.

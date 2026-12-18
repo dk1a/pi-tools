@@ -396,13 +396,16 @@ def _check_scopes_current(root: Path, evidence: dict[str, Any]) -> list[str]:
 
 
 @contextmanager
-def _checkout_lock(root: Path):
+def _checkout_lock(root: Path, *, blocking: bool = True):
     lock_path = _walk_dir(root, ("tmp", "pi"), create=True) / ".lock"
     if lock_path.is_symlink():
         raise EvidenceError(f"symlink lock path not allowed: {lock_path}")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError as exc:
+            raise EvidenceError("evidence checkout busy, retry after checks finish") from exc
         yield
     finally:
         try:
@@ -863,6 +866,7 @@ def run_command(root: Path, task: str, label: str, option_logs: list[str], profi
         attempt_name = f"{(max(numbers) + 1) if numbers else 1:04d}"
         attempt_dir = label_dir / attempt_name
         attempt_dir.mkdir(exist_ok=False)
+        started_ns = time.time_ns()
         exit_code, command_bytes = _run_process(list(command), root)
         for record in scope_records:
             try:
@@ -903,6 +907,7 @@ def run_command(root: Path, task: str, label: str, option_logs: list[str], profi
             for worker_index, raw in enumerate(worker_raws):
                 logs.append(_copy_log(root, attempt_dir, manifest, f"worker_{worker_index:03d}.log", raw, "worker"))
         draft = {"schema": SCHEMA, "task": task, "label": label, "attempt": attempt_name,
+                 "started_ns": started_ns,
                  "command": list(command), "exit": exit_code, "profile": profile,
                  "requires": list(requires), "scopes": scope_records, "env": env_records,
                  "manifest": manifest, "logs": logs}
@@ -1125,7 +1130,7 @@ def _reject_unknown_keys(mapping: dict[str, Any], allowed: set[str], where: str)
         raise EvidenceError(f"plan {where}: unknown keys: {unknown}")
 
 
-def _expand_plan_entries(raw: Any) -> list[dict[str, Any]]:
+def expand_batch_checks(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, dict):
         raise EvidenceError("plan must be a JSON object with schema and checks")
     _reject_unknown_keys(raw, PLAN_TOP_KEYS, "plan")
@@ -1616,7 +1621,7 @@ def _latest_attempt(root: Path, task: str, label: str) -> tuple[str, Path] | Non
     return name, _walk_dir(root, ("tmp", "pi", task, label, name), create=False)
 
 
-def _batch_check(root: Path, check: dict[str, Any]) -> dict[str, Any]:
+def _batch_check(root: Path, check: dict[str, Any], *, since_ns: int | None = None) -> dict[str, Any]:
     task, label = check["task"], check["label"]
     payload: dict[str, Any] = {
         "task": task, "label": label, "attempt": None, "evidence": None,
@@ -1649,6 +1654,11 @@ def _batch_check(root: Path, check: dict[str, Any]) -> dict[str, Any]:
         payload["issues"].append(str(exc))
         return payload
     evidence, analysis = result["evidence"], result["analysis"]
+    if since_ns is not None:
+        started = evidence.get("started_ns")
+        if type(started) is not int or started < since_ns:
+            fail_issues.append("missing start time or evidence predates this worker attempt")
+        payload["sha256"] = result["sha256"]
     payload["verdict"] = result["verdict"]
     payload["exit"] = result["exit"]
     payload["command"] = evidence.get("command")
@@ -1736,6 +1746,8 @@ def _batch_check(root: Path, check: dict[str, Any]) -> dict[str, Any]:
                 fail_issues.append(f"baseline unavailable: {exc}")
             else:
                 be, ba = bresult["evidence"], bresult["analysis"]
+                if since_ns is not None:
+                    bpayload["sha256"] = bresult["sha256"]
                 bpayload["verdict"] = bresult["verdict"]
                 if bresult["extra_problems"]:
                     bpayload["comparable"] = False
@@ -1932,7 +1944,7 @@ def _write_unique_markdown(root: Path, plan_stem: str, content: str) -> Path:
     raise EvidenceError("cannot allocate unique markdown report path")
 
 
-def _print_batch_summary(stream: TextIO, result: dict[str, Any]) -> None:
+def print_batch_summary(stream: TextIO, result: dict[str, Any]) -> None:
     print(f"plan: {result['plan']}", file=stream)
     totals = result["totals"]
     print(f"checks: {totals['checks']} total, {totals['pass']} pass, {totals['review']} review, "
@@ -1975,9 +1987,23 @@ def run_batch(root: Path, plan_path: str, *, as_json: bool = False, markdown_pat
         raw = json.loads(_read_regular(resolved).decode("utf-8"))
     except (EvidenceError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise EvidenceError(f"invalid plan: {exc}") from exc
-    checks = _expand_plan_entries(raw)
-    with _checkout_lock(root):
-        results = [_batch_check(root, check) for check in checks]
+    result = evaluate_batch(root, raw, plan_path, explicit_target=explicit_target)
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=False), file=out)
+    else:
+        print_batch_summary(out, result)
+        print(f"markdown: {result['markdown']}", file=out)
+    return {"fail": 1, "review": 2, "pass": 0}[result["status"]]
+
+
+def evaluate_batch(root: Path, raw: dict[str, Any], plan_path: str, *,
+                   explicit_target: Path | None = None, save: bool = True,
+                   since: dict[str, int] | None = None) -> dict[str, Any]:
+    """Verify a batch offline. Task callers hold a state lock, so never wait on a check."""
+    checks = expand_batch_checks(raw)
+    with _checkout_lock(root, blocking=since is None):
+        results = [_batch_check(root, check, since_ns=since[check["task"]] if since is not None else None)
+                   for check in checks]
         statuses = [item["status"] for item in results]
         overall = "fail" if "fail" in statuses else ("review" if "review" in statuses else "pass")
         result = {"schema": 1, "plan": plan_path,
@@ -1987,19 +2013,16 @@ def run_batch(root: Path, plan_path: str, *, as_json: bool = False, markdown_pat
                              "review": statuses.count("review"),
                              "fail": statuses.count("fail")},
                   "checks": results}
+        if not save:
+            return result
         markdown = _batch_markdown(result)
         if explicit_target is not None:
             _write_markdown_exclusive(explicit_target, markdown)
             target = explicit_target
         else:
-            target = _write_unique_markdown(root, resolved.stem, markdown)
+            target = _write_unique_markdown(root, Path(plan_path).stem, markdown)
         result["markdown"] = target.relative_to(root).as_posix()
-    if as_json:
-        print(json.dumps(result, indent=2, sort_keys=False), file=out)
-    else:
-        _print_batch_summary(out, result)
-        print(f"markdown: {result['markdown']}", file=out)
-    return 1 if overall == "fail" else (2 if overall == "review" else 0)
+    return result
 
 
 def _flag(extra: list[str], condition: bool, message: str) -> None:
@@ -2010,7 +2033,8 @@ def _flag(extra: list[str], condition: bool, message: str) -> None:
 def _inspect_attempt(root: Path, task: str, label: str, attempt_name: str, attempt_dir: Path,
                      *, check_current_scopes: bool = True) -> dict[str, Any]:
     try:
-        evidence = json.loads(_read_regular(attempt_dir / "evidence.json").decode("utf-8"))
+        raw = _read_regular(attempt_dir / "evidence.json")
+        evidence = json.loads(raw.decode("utf-8"))
         if not isinstance(evidence, dict):
             raise EvidenceError("evidence.json must contain a JSON object")
     except (EvidenceError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -2103,7 +2127,7 @@ def _inspect_attempt(root: Path, task: str, label: str, attempt_name: str, attem
         if issue not in extra:
             extra.append(issue)
     verdict = "fail" if extra else analysis["verdict"]
-    return {"evidence": evidence, "analysis": analysis, "extra_problems": extra,
+    return {"evidence": evidence, "analysis": analysis, "sha256": _sha256(raw), "extra_problems": extra,
             "scope_issues": scope_issues, "verdict": verdict, "exit": exit_code,
             "attempt": attempt_name, "attempt_dir": attempt_dir}
 

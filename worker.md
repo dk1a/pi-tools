@@ -62,3 +62,9 @@ inputs and `--env CI` for requested non-secret modes before `--`. Scope
 changes require a rerun. Keep files and command outputs outside other
 workers' scopes. Include changed symbols and specific review questions
 in the handoff.
+
+When the launcher requests `PI_TASK_REPORT`, end with its exact single-line
+JSON format after your findings. List only evidence labels actually run.
+Use `partial` or `blocked` with remaining work when incomplete. On a retry
+or follow-up, run all declared checks again under the same session ID.
+Leave verification of the batch and the acceptance decision to the coordinator.

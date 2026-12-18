@@ -68,7 +68,10 @@ the previous process exits. Avoid `--continue`.
 ## Coordinate a batch with pi-task
 
 Run from the target checkout with Pi on PATH. Give the batch a new name.
-Save a plan such as `tmp/pi/plan.json` with project-specific checks in the briefs.
+Save a plan such as `tmp/pi/plan.json`. A writer can have a `checks` list
+using the [batch format](#verify-a-batch) below. Omit `task` on those
+entries. The launcher validates them before dispatch and supplies the
+worker's generated session ID. Review the exact commands in advance.
 
 ```json
 {
@@ -76,7 +79,12 @@ Save a plan such as `tmp/pi/plan.json` with project-specific checks in the brief
   "decisions": ["Keep the public API stable"],
   "workers": [
     {"name": "parser", "owns": ["src", "tests"],
-     "brief": "Implement the parser change with regression tests. Run label unit with --scope src --scope tests -- python3 -B -m unittest."},
+     "brief": "Implement the parser change with regression tests. Confirm test collection.",
+     "checks": [
+       {"label": "unit", "argv": ["python3", "-B", "-m", "unittest"],
+        "scopes": ["src", "tests"], "suites": {"kind": "generic", "parsed": false},
+        "baseline": null}
+     ]},
     {"name": "docs", "owns": ["docs"], "read_only": true,
      "brief": "Identify documentation affected by the change. Return paths and proposed edits."}
   ]
@@ -89,11 +97,11 @@ pi-task phase fix-42 supervision
 pi-task status fix-42
 pi-task wait fix-42
 pi-task phase fix-42 acceptance
+pi-task verify fix-42
 pi-task report fix-42
-# If a correction is needed, write the details in correction.md first.
-pi-task followup fix-42 parser --brief correction.md
-pi-task wait fix-42
-# Verify the evidence and review changes before closing the task.
+# After inspecting the diff, collection, logs and cited sources
+pi-task decide fix-42 parser accepted --reason "Reviewed the diff and unit test collection"
+pi-task decide fix-42 docs accepted --reason "Checked the references against the parser API"
 pi-task phase fix-42 integration
 pi-task finish fix-42
 pi-task report fix-42
@@ -101,7 +109,7 @@ pi-usage --task fix-42 --by-phase
 ```
 
 Each worker receives a distinct session ID, also used as its pi-evidence
-task ID. Use the IDs printed by start or status in the verification plan.
+task ID. Plans without `checks` still support manual verification.
 Ownership paths must be disjoint, project-relative and free of symlinks.
 Validation at launch helps coordinate writers. It cannot restrict file
 access or detect competing plans. Review the plan, permissions and
@@ -125,6 +133,62 @@ with the objective, initial and current Git status when available,
 worker history and outstanding work. Record decisions, verification and
 risks inside the marked editable regions. Other edits are overwritten.
 Use the handoff for fresh coordinator contexts between independent rounds.
+
+### Review a worker's result
+
+The handoff keeps four outcomes separate. For example, `complete`,
+`report=complete`, `evidence=fail`, `acceptance=pending` means Pi exited
+zero and claimed success, but independent verification failed.
+
+- **Process.** `wait` still checks process exits only. `finish` can close a
+  failed task without accepting it.
+- **Report.** Pi ends its response with one line as shown below. Missing,
+  malformed or nonfinal reports become `unconfirmed`. The worker's labels
+  are claims. Only the coordinator's frozen checks determine verification.
+- **Evidence.** After all workers exit, `pi-task verify NAME` checks the
+  latest archives for every declared label using the offline batch verifier.
+  It never runs the commands. It saves a Markdown report and returns 0 for
+  pass, 1 for failure or no declared checks, and 2 for diagnostics requiring
+  review. Inspect errors separately. A generic suite needs manual collection
+  review. Include source and test scopes to enable freshness checks.
+- **Acceptance.** `decide` records a reason on the latest attempt. Acceptance
+  requires exit 0 and a complete worker report. Writers also need declared
+  checks and a current verification. For a `review` verdict, inspect the
+  diagnostics and include `--ack-review` with the reason. A failed check
+  cannot be overridden. Read-only workers use manual review without checks.
+
+```text
+PI_TASK_REPORT {"outcome":"complete","summary":"Fixed empty input","changed":["src/parser.py"],"labels":["unit"],"remaining":[]}
+```
+
+Use `partial` or `blocked` with a nonempty `remaining` list for unfinished
+work. Keep the entire line within 8192 characters and each list within
+100 nonempty single-line strings.
+
+For corrections, keep the same session and rerun every declared check.
+
+```sh
+pi-task decide fix-42 parser changes_requested --reason "Missing empty-input case"
+pi-task followup fix-42 parser --brief tmp/pi/correction.md
+pi-task wait fix-42
+pi-task verify fix-42
+```
+
+The bound plan lives in `tmp/pi/tasks/NAME/checks.json`. The manifest
+retains its digest, each worker attempt, evidence attempts and archive
+digests, and the decision history. Use matching versions of both tools.
+Linked verification rejects evidence with no start time or a start before
+the current dispatch. This comparison uses the local system clock. Standalone
+`pi-evidence batch` still supports older archives and has no dispatch cutoff.
+
+`status` and `wait` show the recorded snapshot. Once workers settle,
+`report` rechecks current files and archives for the handoff. A changed
+result makes the earlier acceptance stale. Run `verify` again and review
+before accepting. Entering `phase NAME integration` rechecks the evidence
+and requires current acceptance for each worker with checks. Retry if the
+checkout evidence lock is busy. A retry or follow-up starts with pending
+acceptance. These checks coordinate trusted local processes and cannot
+authenticate a worker or stop edits after inspection.
 
 ## Record a check
 

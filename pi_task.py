@@ -5,6 +5,8 @@ Usage:
   pi_task.py start NAME --plan FILE
   pi_task.py status NAME
   pi_task.py wait NAME
+  pi_task.py verify NAME
+  pi_task.py decide NAME WORKER accepted|changes_requested --reason TEXT
   pi_task.py report NAME
   pi_task.py followup NAME WORKER --brief FILE
   pi_task.py resume NAME
@@ -16,6 +18,8 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -27,6 +31,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
@@ -55,6 +60,25 @@ class TaskError(Exception):
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+@cache
+def _evidence():
+    # The installed launcher uses python -I. Load only the trusted sibling, never cwd.
+    path = Path(__file__).resolve().with_name("pi_evidence.py")
+    spec = importlib.util.spec_from_file_location("pi_evidence", path)
+    if spec is None or spec.loader is None:
+        raise TaskError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except (OSError, ImportError) as exc:
+        raise TaskError(f"cannot load {path}: {exc}") from exc
+    return module
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _validate_name(value: object, what: str) -> str:
@@ -408,13 +432,31 @@ def _load_plan(root: Path, raw_path: str) -> dict[str, Any]:
         if not isinstance(read_only, bool):
             raise TaskError(f"{where} read_only must be a boolean")
         worker = {"name": name, "owns": owns, "brief": brief, "read_only": read_only}
+        if "checks" in item:
+            checks = item["checks"]
+            if read_only:
+                raise TaskError(f"{where}: read-only workers cannot run checks")
+            if not isinstance(checks, list) or not checks or any(
+                not isinstance(check, dict) or "task" in check for check in checks
+            ):
+                raise TaskError(f"{where}: checks must be a nonempty list of batch checks without task")
+            worker["checks"] = checks
         parsed.append(worker)
+    if "checks" in raw:
+        raise TaskError("declare checks on individual workers")
     plan: dict[str, Any] = {"objective": objective.strip(), "workers": parsed}
     if codex is not None:
         plan["codex"] = codex.strip()
     if normalized_decisions:
         plan["decisions"] = normalized_decisions
     return plan
+
+
+def _bound_checks(plan: dict[str, Any], workers: dict[str, Any]) -> dict[str, Any]:
+    return {"schema": 1, "checks": [
+        dict(check, task=workers[worker["name"]]["session_id"])
+        for worker in plan["workers"] for check in worker.get("checks", [])
+    ]}
 
 
 def _guide_installed() -> bool:
@@ -466,7 +508,57 @@ def _build_prompt(
         f"## {heading}",
         brief_text.strip(),
     ])
+    if worker.get("checks"):
+        lines.extend([
+            "", "## Expected evidence",
+            "Run these authorized checks afresh for this attempt using pi-evidence run with "
+            "your session ID, the exact argv and applicable profile, scopes and non-secret env.",
+            json.dumps(worker["checks"]),
+        ])
+    lines.extend([
+        "", "End with exactly one final line (no code fence, at most 8192 characters):",
+        'PI_TASK_REPORT {"outcome":"complete","summary":"result","changed":[],"labels":[],"remaining":[]}',
+        "Use complete, partial or blocked. List changed paths, evidence labels run and remaining "
+        "work as arrays of strings. Include remaining work for partial or blocked only.",
+    ])
     return "\n".join(lines) + "\n"
+
+
+def _parse_worker_report(tail: str) -> dict[str, Any]:
+    """Only the last nonblank line can be a claim. Never infer success from prose."""
+    line = tail.rstrip(" \t\r\n").rsplit("\n", 1)[-1].strip(" \t\r")
+    marker = "PI_TASK_REPORT "
+    if not line.startswith(marker):
+        return {"outcome": "unconfirmed", "reason": "missing report"}
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate field")
+        return obj
+
+    def text(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+
+    invalid = {"outcome": "unconfirmed", "reason": "invalid report"}
+    if len(line) > 8192:
+        return invalid
+    try:
+        report = json.loads(line[len(marker):], object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return invalid
+    lists = ("changed", "labels", "remaining")
+    if not isinstance(report, dict) or set(report) != {"outcome", "summary", *lists}:
+        return invalid
+    if report["outcome"] not in ("complete", "partial", "blocked") or not text(report["summary"]):
+        return invalid
+    for key in lists:
+        items = report[key]
+        if not isinstance(items, list) or len(items) > 100 or not all(text(s) for s in items):
+            return invalid
+    if bool(report["remaining"]) != (report["outcome"] != "complete"):
+        return invalid
+    return report
 
 
 def _unique_session_id(used: set[str]) -> str:
@@ -565,13 +657,73 @@ def _repair_stale_locked(root: Path, task_dir: Path, manifest: dict[str, Any]) -
     return changed
 
 
-def _snapshot(root: Path, name: str, *, repair: bool = True) -> dict[str, Any]:
+def _acceptance(attempt: dict[str, Any]) -> str:
+    decisions = attempt.get("decisions", [])
+    if not decisions:
+        return "pending"
+    last = decisions[-1]
+    if last["decision"] == "accepted" and last["verification"] != attempt.get("verification", {}).get("digest"):
+        return "stale"
+    return last["decision"]
+
+
+def _refresh_checks(root: Path, task_dir: Path, manifest: dict[str, Any],
+                    plan: dict[str, Any], *, save: bool = False) -> dict[str, Any]:
+    """Caller holds the task lock. Bind results to the latest dispatch, never to worker claims."""
+    workers = manifest["workers"]
+    checks = _read_json(task_dir / "checks.json", "frozen checks")
+    if _digest(checks) != manifest.get("checks_sha256") or checks != _bound_checks(plan, workers):
+        raise TaskError("frozen checks no longer match the task", code=1)
+    since: dict[str, int] = {}
+    for info in workers.values():
+        if not info["attempts"] or info["attempts"][-1]["ended_at"] is None:
+            raise TaskError("wait for all workers before verifying evidence", code=1)
+        started = info["attempts"][-1].get("started_ns")
+        if type(started) is not int or started <= 0:
+            raise TaskError("missing worker attempt start time", code=1)
+        since[info["session_id"]] = started
+    evidence = _evidence()
+    try:
+        result = evidence.evaluate_batch(root, checks, str((task_dir / "checks.json").relative_to(root)),
+                                         save=save, since=since)
+    except (evidence.EvidenceError, OSError) as exc:
+        raise TaskError(f"cannot verify evidence: {exc}", code=1) from exc
+    for info in workers.values():
+        rows = [row for row in result["checks"] if row["task"] == info["session_id"]]
+        if not rows:
+            continue
+        attempt = info["attempts"][-1]
+        digest = _digest([manifest["checks_sha256"], len(info["attempts"]), rows])
+        previous = attempt.get("verification", {})
+        if not save and digest == previous.get("digest"):
+            continue
+        statuses = {row["status"] for row in rows}
+        attempt["verification"] = {
+            "status": "fail" if "fail" in statuses else "review" if "review" in statuses else "pass",
+            "at": _now(), "digest": digest, "markdown": result.get("markdown"),
+            "checks": [
+                {"issues": [issue[:240] for issue in row["issues"][:3]],
+                 "scopes": row["scopes"]["status"],
+                 **{key: row.get(key) for key in
+                    ("label", "attempt", "status", "exit", "sha256", "evidence", "totals")}}
+                for row in rows
+            ],
+        }
+    return result
+
+
+def _snapshot(root: Path, name: str, *, repair: bool = True, refresh: bool = False) -> dict[str, Any]:
     task_dir = _task_dir(root, name, create=False)
     with _state_lock(task_dir):
         manifest = _load_manifest(task_dir)
         if repair:
             _repair_stale_locked(root, task_dir, manifest)
         plan = _load_plan_snapshot(task_dir)
+        if refresh and manifest.get("checks_sha256") and all(
+            info["attempts"] and info["attempts"][-1]["ended_at"] is not None
+            for info in manifest["workers"].values()
+        ):
+            _refresh_checks(root, task_dir, manifest, plan)
         plan_workers = {
             item.get("name"): item
             for item in plan.get("workers", [])
@@ -593,6 +745,7 @@ def _snapshot(root: Path, name: str, *, repair: bool = True) -> dict[str, Any]:
                 "exit_code": exit_code,
                 "owns": spec.get("owns", []),
                 "read_only": bool(spec.get("read_only", False)),
+                "expects_checks": bool(spec.get("checks")),
             })
         return {
             "name": name,
@@ -638,6 +791,12 @@ def _format_status(snapshot: dict[str, Any]) -> list[str]:
             detail += " read_only=true"
         if last is not None:
             detail += f" exit={last.get('exit_code')} log={last.get('log')}"
+            claim = last.get("worker_report", {}).get("outcome", "unconfirmed")
+            verification = last.get("verification", {})
+            state = verification.get("status", "unchecked" if item["expects_checks"] else "not_declared")
+            detail += f" report={claim} evidence={state} acceptance={_acceptance(last)}"
+            if verification:
+                detail += f" checked_at={verification['at']}"
         if item["reason"]:
             detail += f" reason={item['reason']}"
         lines.append(detail)
@@ -652,7 +811,8 @@ def _format_status(snapshot: dict[str, Any]) -> list[str]:
 
 
 def _record_attempt_result(
-    task_dir: Path, worker: str, attempt_no: int, exit_code: int, expected_started: str | None
+    task_dir: Path, worker: str, attempt_no: int, exit_code: int, expected_started: str | None,
+    report: dict[str, Any],
 ) -> bool:
     with _state_lock(task_dir):
         manifest = _load_manifest(task_dir)
@@ -672,6 +832,7 @@ def _record_attempt_result(
             return False
         attempt["ended_at"] = _now()
         attempt["exit_code"] = exit_code
+        attempt["worker_report"] = report
         _write_json(task_dir / "manifest.json", manifest)
         return True
 
@@ -753,6 +914,7 @@ def _schedule(
                 return False, str(exc)
             attempt = {
                 "kind": kind,
+                "started_ns": time.time_ns(),
                 "started_at": _now(),
                 "ended_at": None,
                 "exit_code": None,
@@ -957,14 +1119,15 @@ def _run_worker(root: Path, name: str, worker: str, attempt_no: int, lock_fd: in
         exit_code = 130 if isinstance(exc, KeyboardInterrupt) else 127
         write_log(f"[pi-task] runner error: {type(exc).__name__}: {exc}\n")
     finally:
-        write_log(f"[pi-task] ended_at={_now()} exit_code={exit_code}\n")
+        report = _parse_worker_report(_log_tail(root, log_rel))
+        write_log(f"\n[pi-task] ended_at={_now()} exit_code={exit_code}\n")
         try:
             os.close(log_fd)
         except OSError:
             pass
         expected_started = spec.get("started_at") if isinstance(spec.get("started_at"), str) else None
         try:
-            _record_attempt_result(task_dir, worker, attempt_no, exit_code, expected_started)
+            _record_attempt_result(task_dir, worker, attempt_no, exit_code, expected_started, report)
         except Exception:
             pass
         try:
@@ -978,12 +1141,19 @@ def _cmd_start(root: Path, name: str, plan_path: str) -> int:
     name = _validate_name(name, "task")
     plan = _load_plan(root, plan_path)
     initial_git = _git_status(root)
-    task_dir = _task_dir(root, name, create=True)
-    _ensure_layout(task_dir)
     used: set[str] = set()
     workers: dict[str, Any] = {}
     for worker in plan["workers"]:
         workers[worker["name"]] = {"session_id": _unique_session_id(used), "attempts": []}
+    checks = _bound_checks(plan, workers)
+    if checks["checks"]:
+        evidence = _evidence()
+        try:
+            evidence.expand_batch_checks(checks)
+        except evidence.EvidenceError as exc:
+            raise TaskError(f"invalid worker checks: {exc}") from exc
+    task_dir = _task_dir(root, name, create=True)
+    _ensure_layout(task_dir)
     started = _now()
     manifest: dict[str, Any] = {
         "name": name,
@@ -996,6 +1166,9 @@ def _cmd_start(root: Path, name: str, plan_path: str) -> int:
     if plan.get("codex"):
         manifest["codex"] = plan["codex"]
     with _state_lock(task_dir):
+        if checks["checks"]:
+            manifest["checks_sha256"] = _digest(checks)
+            _write_json(task_dir / "checks.json", checks)
         _write_json(task_dir / "plan.json", plan)
         _write_json(task_dir / "initial-git-status.json", {
             "captured_at": _now(),
@@ -1039,6 +1212,57 @@ def _cmd_wait(root: Path, name: str) -> int:
     for line in _format_status(snapshot):
         print(line)
     return 0 if snapshot["workers"] and not snapshot["outstanding"] else 1
+
+
+def _cmd_verify(root: Path, name: str) -> int:
+    task_dir = _task_dir(root, name, create=False)
+    with _state_lock(task_dir):
+        manifest = _load_manifest(task_dir)
+        if not manifest.get("checks_sha256"):
+            raise TaskError("no checks declared for this task", code=1)
+        result = _refresh_checks(root, task_dir, manifest, _load_plan_snapshot(task_dir), save=True)
+        _write_json(task_dir / "manifest.json", manifest)
+    _evidence().print_batch_summary(sys.stdout, result)
+    print(f"markdown: {result['markdown']}")
+    return {"pass": 0, "fail": 1, "review": 2}[result["status"]]
+
+
+def _cmd_decide(root: Path, name: str, worker: str, decision: str, reason: str, ack_review: bool) -> int:
+    if not reason.strip() or not reason.isprintable() or len(reason) > 2000:
+        raise TaskError("provide a short, single-line decision reason")
+    task_dir = _task_dir(root, name, create=False)
+    with _state_lock(task_dir):
+        manifest = _load_manifest(task_dir)
+        if manifest.get("ended_at"):
+            raise TaskError("task is finished", code=1)
+        info = manifest["workers"].get(worker)
+        if not info or not info["attempts"] or info["attempts"][-1]["ended_at"] is None:
+            raise TaskError("expected a worker with a finished attempt", code=1)
+        attempt = info["attempts"][-1]
+        if decision == "accepted":
+            if attempt["exit_code"] != 0 or attempt.get("worker_report", {}).get("outcome") != "complete":
+                raise TaskError("acceptance requires exit 0 and a complete worker report", code=1)
+            plan = _load_plan_snapshot(task_dir)
+            spec = next((item for item in plan["workers"] if item["name"] == worker), None)
+            if spec is None:
+                raise TaskError("worker missing from plan snapshot")
+            if spec.get("checks"):
+                _refresh_checks(root, task_dir, manifest, plan)
+                verification = attempt["verification"]
+                if verification["status"] == "fail" or not verification["markdown"]:
+                    raise TaskError("failed, changed or unchecked evidence, run pi-task verify first", code=1)
+                if verification["status"] == "review" and not ack_review:
+                    raise TaskError("review diagnostics and pass --ack-review to accept", code=1)
+            elif not spec.get("read_only"):
+                raise TaskError("writer acceptance requires declared checks", code=1)
+        record = {"decision": decision, "reason": reason,
+                  "verification": attempt.get("verification", {}).get("digest")}
+        history = attempt.setdefault("decisions", [])
+        if not history or any(history[-1][key] != value for key, value in record.items()):
+            history.append({**record, "at": _now(), "evidence": attempt.get("verification")})
+        _write_json(task_dir / "manifest.json", manifest)
+    print(f"{name}/{worker} attempt {len(info['attempts'])}: {decision}")
+    return 0
 
 
 def _extract_regions(text: str) -> dict[str, str]:
@@ -1121,6 +1345,7 @@ def _render_handoff(root: Path, snapshot: dict[str, Any], existing_text: str) ->
                 f"log={attempt.get('log')}"
             )
     outcome_lines = []
+    risk_lines: list[str] = []
     for item in snapshot["workers"]:
         last = item["last"]
         if last is None:
@@ -1130,9 +1355,33 @@ def _render_handoff(root: Path, snapshot: dict[str, Any], existing_text: str) ->
                 f"- {item['name']}: {item['status']} (exit={item['exit_code']}, "
                 f"log={last.get('log')})"
             )
+            claim = last.get("worker_report", {"outcome": "unconfirmed"})
+            # Keep untrusted claims out of editable region markers and Markdown markup.
+            outcome_lines.append("  - Worker report (unverified)")
+            outcome_lines.append("")
+            outcome_lines.append("        " + json.dumps(claim, ensure_ascii=False).replace("<", r"\u003c"))
+            outcome_lines.append("")
+            verification = last.get("verification")
+            if verification:
+                for check in verification["checks"]:
+                    outcome_lines.append(
+                        f"  - {check['label']}: {check['status']} exit={check['exit']} "
+                        f"attempt={check['attempt']} scopes={check['scopes']} "
+                        f"totals={check['totals']} {check['evidence'] or ''}"
+                    )
+                    for issue in check["issues"]:
+                        outcome_lines.append("    - " + json.dumps(issue).replace("<", r"\u003c"))
+                if verification["markdown"]:
+                    outcome_lines.append(f"  - Batch report: {verification['markdown']}")
+            acceptance = _acceptance(last)
+            outcome_lines.append(f"  - Acceptance: {acceptance}")
+            if last.get("decisions"):
+                decision = last["decisions"][-1]
+                outcome_lines.append(f"  - Last decision ({decision['at']}): {decision['reason']}")
+            if item["expects_checks"] and acceptance != "accepted":
+                risk_lines.append(f"- {item['name']}: acceptance {acceptance}. Review evidence before integration.")
     if not outcome_lines:
         outcome_lines.append("- No workers recorded.")
-    risk_lines: list[str] = []
     if manifest.get("ended_at") is None:
         risk_lines.append("- Task is not finished; usage window remains open.")
     for item in snapshot["outstanding"]:
@@ -1148,6 +1397,8 @@ def _render_handoff(root: Path, snapshot: dict[str, Any], existing_text: str) ->
         f"- Plan snapshot: tmp/pi/tasks/{name}/plan.json",
         f"- Handoff: tmp/pi/tasks/{name}/handoff.md",
     ]
+    if manifest.get("checks_sha256"):
+        evidence_lines.append(f"- Checks: tmp/pi/tasks/{name}/checks.json sha256={manifest['checks_sha256']}")
     if manifest.get("codex"):
         evidence_lines.append(f"- Codex rollout: {manifest['codex']}")
     for item in snapshot["workers"]:
@@ -1225,7 +1476,7 @@ def _render_handoff(root: Path, snapshot: dict[str, Any], existing_text: str) ->
 
 
 def _cmd_report(root: Path, name: str) -> int:
-    snapshot = _snapshot(root, name, repair=True)
+    snapshot = _snapshot(root, name, repair=True, refresh=True)
     handoff_path = snapshot["task_dir"] / "handoff.md"
     existing = ""
     try:
@@ -1310,6 +1561,13 @@ def _cmd_phase(root: Path, name: str, phase: str) -> int:
         manifest = _load_manifest(task_dir)
         if manifest.get("ended_at") is not None:
             raise TaskError("task is finished", code=1)
+        if phase == "integration" and manifest.get("checks_sha256"):
+            plan = _load_plan_snapshot(task_dir)
+            _refresh_checks(root, task_dir, manifest, plan)
+            pending = [spec["name"] for spec in plan["workers"] if spec.get("checks")
+                       and _acceptance(manifest["workers"][spec["name"]]["attempts"][-1]) != "accepted"]
+            if pending:
+                raise TaskError("integration requires fresh acceptance: " + ", ".join(pending), code=1)
         phases = manifest["phases"]
         if phases and isinstance(phases[-1], dict) and phases[-1].get("name") == phase:
             print(f"phase {name}: {phase} (unchanged)")
@@ -1356,9 +1614,15 @@ def main(argv: list[str] | None = None) -> int:
     start = sub.add_parser("start", help="create a task and dispatch all workers")
     start.add_argument("name")
     start.add_argument("--plan", required=True, metavar="FILE")
-    for command in ("status", "wait", "report", "resume", "finish"):
+    for command in ("status", "wait", "report", "resume", "finish", "verify"):
         child = sub.add_parser(command)
         child.add_argument("name")
+    decide = sub.add_parser("decide", help="record coordinator review of the latest worker attempt")
+    decide.add_argument("name")
+    decide.add_argument("worker")
+    decide.add_argument("decision", choices=("accepted", "changes_requested"))
+    decide.add_argument("--reason", required=True)
+    decide.add_argument("--ack-review", action="store_true", help="acknowledge reviewed diagnostics")
     followup = sub.add_parser("followup", help="send a follow-up brief to a worker")
     followup.add_argument("name")
     followup.add_argument("worker")
@@ -1380,6 +1644,10 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_status(root, args.name)
         if args.command == "wait":
             return _cmd_wait(root, args.name)
+        if args.command == "verify":
+            return _cmd_verify(root, args.name)
+        if args.command == "decide":
+            return _cmd_decide(root, args.name, args.worker, args.decision, args.reason, args.ack_review)
         if args.command == "report":
             return _cmd_report(root, args.name)
         if args.command == "followup":

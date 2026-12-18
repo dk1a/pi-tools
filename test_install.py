@@ -60,18 +60,24 @@ with (folder / ("sample_" + session + ".jsonl")).open("a") as f:
         usage=dict(input=11, cacheRead=2, cacheWrite=0, output=3)))), file=f)
 subprocess.run(["pi-evidence", "run", session, "unit", "--scope", "src",
                 "--", "echo", "passed"], check=True)
+print('PI_TASK_REPORT {"outcome":"complete","summary":"tested","changed":[],"labels":["unit"],"remaining":[]}')
 """)
         fake.chmod(0o700)
         (self.root / "src").mkdir()
         (self.root / "src/example").write_text("tested")
         rollout = self.root / "rollout.jsonl"
         plan = dict(objective="Check CLI wiring", codex=str(rollout),
-                    workers=[dict(name="alpha", owns=["src"], brief="Test src")])
+                    workers=[dict(name="alpha", owns=["src"], brief="Test src", checks=[
+                        dict(label="unit", argv=["echo", "passed"], scopes=["src"],
+                             coverage={"files": ["src/example"]}, baseline=None)])])
         (self.root / "plan.json").write_text(json.dumps(plan))
         rollout.touch()
         self.cli("pi-task", "start", "demo", "--plan", "plan.json")
         self.cli("pi-task", "wait", "demo")
         self.cli("pi-task", "phase", "demo", "acceptance")
+        self.assertIn("status: PASS", self.cli("pi-task", "verify", "demo"))
+        self.cli("pi-task", "decide", "demo", "alpha", "accepted", "--reason", "Inspected output")
+        self.cli("pi-task", "phase", "demo", "integration")
         self.cli("pi-task", "finish", "demo")
         manifest = json.loads((self.root / "tmp/pi/tasks/demo/manifest.json").read_text())
         session = manifest["workers"]["alpha"]["session_id"]
@@ -83,6 +89,7 @@ subprocess.run(["pi-evidence", "run", session, "unit", "--scope", "src",
         self.assertEqual(batch["status"], "pass")
         self.assertIn(session, (self.root / batch["markdown"]).read_text())
         (self.root / "src/example").write_text("later edit")
+        self.assertIn("evidence=fail acceptance=stale", self.cli("pi-task", "report", "demo"))
         self.assertIn("stale source", self.cli("pi-evidence", "verify", session, "unit", expected=1))
         stale = json.loads(self.cli("pi-evidence", "batch", "checks.json", "--json", expected=1))
         self.assertEqual(stale["status"], "fail")

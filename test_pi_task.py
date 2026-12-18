@@ -68,6 +68,9 @@ def finish(message, code=0, err=False):
 
 if mode == "success":
     finish("fake pi success " + sid + " call " + str(count))
+if mode == "report":
+    finish("PI_TASK_REPORT " + json.dumps(dict(
+        outcome="complete", summary="Tests passed", changed=[], labels=["unit"], remaining=[])))
 if mode == "sleep":
     time.sleep(delay)
     finish("fake pi sleep done " + sid)
@@ -331,6 +334,156 @@ class PiTaskTests(unittest.TestCase):
         self.assertIn("task parallel: active", status.stdout)
         self.assertIn("codex_thread_id: thread-test-1", status.stdout)
         self.assertIn("workers: 2 (complete=2)", status.stdout)
+
+    def task_cli(self, *args: str, expected: int = 0) -> str:
+        result = self.run_cli(*args)
+        self.assertEqual(result.returncode, expected, (args, result.stdout, result.stderr))
+        return result.stdout + result.stderr
+
+    def start_checked(self, message: str = "ok", mode: str = "report") -> str:
+        (self.root / "src").mkdir()
+        (self.root / "src/example").write_text("original")
+        check = {"label": "unit", "argv": ["echo", message], "scopes": ["src"],
+                 "suites": {"kind": "generic", "parsed": False}, "baseline": None}
+        plan = self.plan("linked", [dict(name="w", owns=["src"], brief="fake-mode: " + mode,
+                                        checks=[check])])
+        self.task_cli("start", "linked", "--plan", str(plan))
+        plan.write_text("{}")  # Subsequent commands must use the launch snapshot.
+        self.task_cli("wait", "linked")
+        sid = self.manifest("linked")["workers"]["w"]["session_id"]
+        checks = json.loads((self.root / "tmp/pi/tasks/linked/checks.json").read_text())
+        self.assertEqual(checks, {"schema": 1, "checks": [dict(check, task=sid)]})
+        self.assertIn(json.dumps([check]), self.invocations()[0]["prompt"])
+        return sid
+
+    def run_evidence(self, sid: str, message: str = "ok", expected: int = 0) -> None:
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT.with_name("pi_evidence.py")), "run", sid,
+             "unit", "--scope", "src", "--", "echo", message],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def decide(self, expected: int = 0, *extra: str) -> str:
+        return self.task_cli("decide", "linked", "w", "accepted", "--reason", "Reviewed output",
+                             *extra, expected=expected)
+
+    def test_frozen_checks_invalid_before_dispatch(self) -> None:
+        check = dict(label="unit", argv=["echo", "ok"], baseline=None)
+        for checks in ([], [dict(check, task="other")], [check, check], [dict(check, argv=None)],
+                       [dict(label="unit", argv=["echo"])], [dict(check, scopes=["../outside"])]):
+            plan = self.plan("bad", [dict(name="w", owns=["x"], brief="test", checks=checks)])
+            self.task_cli("start", "bad", "--plan", str(plan), expected=2)
+            self.assertFalse((self.root / "tmp/pi/tasks/bad").exists())
+        self.assertEqual(self.invocations(), [])
+
+    def test_claim_without_evidence_then_wrong_command(self) -> None:
+        sid = self.start_checked()
+        self.assertIn("report=complete evidence=unchecked acceptance=pending", self.task_cli("status", "linked"))
+        self.task_cli("verify", "linked", expected=1)
+        self.assertIn("evidence=fail", self.task_cli("wait", "linked"))
+        self.run_evidence(sid, "different")
+        self.assertIn("argv mismatch", self.task_cli("verify", "linked", expected=1))
+        self.decide(1)
+        self.task_cli("decide", "linked", "w", "changes_requested", "--reason", "Wrong command")
+        self.assertIn("acceptance=changes_requested", self.task_cli("report", "linked"))
+        self.task_cli("phase", "linked", "integration", expected=1)
+        self.task_cli("finish", "linked")  # Closing a failed task is still allowed.
+
+    def test_missing_handoff_does_not_hide_clean_evidence(self) -> None:
+        sid = self.start_checked(mode="success")
+        self.run_evidence(sid)
+        self.task_cli("verify", "linked")
+        self.assertIn("report=unconfirmed evidence=pass acceptance=pending", self.task_cli("status", "linked"))
+        self.assertIn("complete worker report", self.decide(1))
+
+    def test_followup_cannot_inherit_acceptance_or_reuse_checks(self) -> None:
+        sid = self.start_checked()
+        self.run_evidence(sid)
+        self.task_cli("verify", "linked")
+        self.decide()
+        self.decide()
+        brief = self.brief("correction", "fake-mode: report")
+        self.task_cli("followup", "linked", "w", "--brief", str(brief))
+        self.assertIn("evidence=unchecked acceptance=pending", self.task_cli("wait", "linked"))
+        self.assertIn("predates", self.task_cli("verify", "linked", expected=1))
+        self.decide(1)
+        self.run_evidence(sid)
+        self.task_cli("verify", "linked")
+        self.decide()
+        history = self.manifest("linked")["workers"]["w"]["attempts"]
+        self.assertEqual([len(a["decisions"]) for a in history], [1, 1])
+        self.assertEqual([a["verification"]["checks"][0]["attempt"] for a in history], ["0001", "0002"])
+        self.assertNotEqual(history[0]["verification"]["digest"], history[1]["verification"]["digest"])
+
+    def test_live_recheck_prevents_stale_acceptance(self) -> None:
+        sid = self.start_checked()
+        self.run_evidence(sid)
+        self.task_cli("verify", "linked")
+        self.decide()
+        self.run_evidence(sid)
+        self.assertIn("evidence=pass acceptance=stale", self.task_cli("report", "linked"))
+        self.decide(1)
+        self.task_cli("verify", "linked")
+        self.decide()
+        self.task_cli("phase", "linked", "integration")
+        (self.root / "src/example").write_text("changed")
+        self.assertIn("evidence=fail acceptance=stale", self.task_cli("report", "linked"))
+        self.task_cli("phase", "linked", "integration", expected=1)
+        self.assertIn("stale source", self.task_cli("verify", "linked", expected=1))
+        self.decide(1)
+        (self.root / "tmp/pi/tasks/linked/checks.json").write_text("{}")
+        self.assertIn("frozen checks", self.task_cli("verify", "linked", expected=1))
+
+    def test_review_requires_acknowledgement(self) -> None:
+        warning = "WARNING: inspect this"
+        sid = self.start_checked(warning)
+        self.run_evidence(sid, warning, expected=2)
+        self.assertIn("status: REVIEW", self.task_cli("verify", "linked", expected=2))
+        self.assertIn("--ack-review", self.decide(1))
+        self.decide(0, "--ack-review")
+        self.assertIn("evidence=review acceptance=accepted", self.task_cli("report", "linked"))
+
+    def test_same_label_isolated_by_worker_and_checkout_lock(self) -> None:
+        (self.root / "src").mkdir()
+        check = dict(labels=["unit"], argv=["echo", "ok"], scopes=["src"], baseline=None)
+        plan = self.plan("linked", [dict(name=name, owns=[name], brief="fake-mode: report", checks=[check])
+                                    for name in ("w", "second")])
+        self.task_cli("start", "linked", "--plan", str(plan))
+        self.task_cli("wait", "linked")
+        workers = self.manifest("linked")["workers"]
+        self.run_evidence(workers["w"]["session_id"])
+        with (self.root / "tmp/pi/.lock").open("r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("busy", self.task_cli("verify", "linked", expected=1))
+        self.assertIn("2 total, 1 pass, 0 review, 1 fail", self.task_cli("verify", "linked", expected=1))
+        self.decide()
+        self.assertIn("second", self.task_cli("phase", "linked", "integration", expected=1))
+        self.run_evidence(workers["second"]["session_id"])
+        self.task_cli("verify", "linked")
+        self.task_cli("decide", "linked", "second", "accepted", "--reason", "Reviewed second log")
+        self.task_cli("phase", "linked", "integration")
+        log = self.root / "tmp/pi" / workers["second"]["session_id"] / "unit/0001/command.log"
+        log.write_text("altered archive")
+        self.assertIn("evidence=fail acceptance=stale", self.task_cli("report", "linked"))
+        handoff = (self.root / "tmp/pi/tasks/linked/handoff.md").read_text()
+        self.assertIn("sha256 mismatch", handoff)
+        self.assertIn("Reviewed second log", handoff)
+
+    def test_read_only_acceptance_and_invalid_claims(self) -> None:
+        import pi_task
+        marker = "PI_TASK_REPORT "
+        report = dict(outcome="partial", summary="one finding", changed=[], labels=[], remaining=["check"])
+        self.assertEqual(pi_task._parse_worker_report("log\n" + marker + json.dumps(report)), report)
+        for raw in [json.dumps(dict(report, outcome="complete")), json.dumps(dict(report, remaining=[])),
+                    json.dumps(dict(report, summary="multiple\nlines")), json.dumps(report) + "\nmore",
+                    json.dumps(report)[:-1] + ',"summary":"duplicate"}', "[" * 2000, "bad", "x" * 9000]:
+            self.assertEqual(pi_task._parse_worker_report(marker + raw)["outcome"], "unconfirmed")
+        plan = self.plan("read", [dict(name="r", read_only=True, owns=["docs"], brief="fake-mode: report")])
+        self.task_cli("start", "read", "--plan", str(plan))
+        self.task_cli("wait", "read")
+        self.task_cli("verify", "read", expected=1)
+        self.task_cli("decide", "read", "r", "accepted", "--reason", "Checked cited lines")
+        self.assertIn("evidence=not_declared acceptance=accepted", self.task_cli("report", "read"))
 
     def test_plan_validation_rejects_bad_plans(self) -> None:
         cases = [
