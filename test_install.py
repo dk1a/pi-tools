@@ -101,3 +101,47 @@ print('PI_TASK_REPORT {"outcome":"complete","summary":"tested","changed":[],"lab
         report = json.loads(self.cli("pi-usage", "--task", "demo", "--by-phase"))
         self.assertEqual(report["pi"]["totals"]["input_tokens"], 11)
         self.assertEqual(report["codex"]["totals"]["uncached_input_tokens"], 8)
+
+    def test_installed_regression_requires_both_runs(self):
+        self.cli("git", "init", "-q")
+        implementation = self.root / "counter.py"
+        implementation.write_text("def reset(): return 1\n")
+        self.cli("git", "add", "counter.py")
+        self.cli("git", "-c", "user.name=fixture", "-c", "user.email=a@example.org",
+                 "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "old")
+        base = self.cli("git", "rev-parse", "HEAD").strip()
+        implementation.write_text("def reset(): return 0\n")
+        (self.root / "test_counter.py").write_text("""import unittest, counter
+class Case(unittest.TestCase):
+    def test_reset(self):
+        self.assertEqual(counter.reset(), 0, "counter still set")
+""")
+        check = dict(label="reset", argv=["python3", "-B", "-m", "unittest", "-v", "test_counter"],
+                     scopes=["counter.py", "test_counter.py"], baseline=None,
+                     regression=dict(runner="unittest", base=base, implementation=["counter.py"],
+                                     test="test_reset", failure="counter still set"))
+        plan = dict(objective="Verify reset", workers=[
+            dict(name="writer", owns=check["scopes"], brief="Verify the focused fix", checks=[check])])
+        (self.root / "plan.json").write_text(json.dumps(plan))
+        fake = self.bin / "pi"
+        fake.write_text(f"""#!/usr/bin/env python3
+import json, subprocess, sys
+sid = sys.argv[sys.argv.index("--session-id") + 1]
+subprocess.run(["pi-evidence", "run", sid, "reset", "--scope", "counter.py", "--scope", "test_counter.py",
+                "--regression", "{base}", "--implementation", "counter.py", "--test", "test_reset",
+                "--failure", "counter still set", "--", *{check['argv']!r}], check=True)
+print("PI_TASK_REPORT", json.dumps(dict(outcome="complete", summary="fixed", changed=[], labels=["reset"], remaining=[])))
+""")
+        fake.chmod(0o700)
+        self.cli("pi-task", "start", "repair", "--plan", "plan.json")
+        self.cli("pi-task", "wait", "repair")
+        self.assertIn("red exit=1", self.cli("pi-task", "verify", "repair"))
+        self.cli("pi-task", "decide", "repair", "writer", "accepted", "--reason", "Inspected both logs")
+        self.cli("pi-task", "report", "repair")
+        task = self.root / "tmp/pi/tasks/repair"
+        self.assertIn("green (0/1 failed)", (task / "handoff.md").read_text())
+        sid = json.loads((task / "manifest.json").read_text())["workers"]["writer"]["session_id"]
+        self.cli("pi-evidence", "run", sid, "reset", "--scope", "counter.py",
+                 "--scope", "test_counter.py", "--", *check["argv"])
+        self.assertIn("regression specification mismatch", self.cli("pi-task", "verify", "repair", expected=1))
+        self.cli("pi-task", "phase", "repair", "integration", expected=1)

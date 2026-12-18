@@ -443,6 +443,56 @@ class PiTaskTests(unittest.TestCase):
         self.decide(0, "--ack-review")
         self.assertIn("evidence=review acceptance=accepted", self.task_cli("report", "linked"))
 
+    def test_godot_claims_checked_against_wrapper_logs(self) -> None:
+        from test_pi_evidence import totals_block
+        (self.root / "src").mkdir()
+        (self.root / "wrapper.py").write_text(
+            "from pathlib import Path\n"
+            "print(Path('report.txt').read_text())\n"
+            "print('EXIT: 0')\n"
+            "print('LOG: result.log')\n"
+        )
+        profiles = ("gut", "check", "shutdown")
+        argv = [sys.executable, "wrapper.py"]
+        checks = [dict(label=p, argv=argv, scopes=["src"], suites={"kind": p, "parsed": p == "gut"},
+                       baseline="reference/check/0001" if p == "check" else None) for p in profiles]
+        plan = self.plan("linked", [dict(name="w", owns=["src"], brief="fake-mode: report", checks=checks)])
+
+        def record(task: str, profile: str, altered: bool, expected: int) -> None:
+            report, log = "", "engine output\n"
+            if profile == "gut":
+                log = totals_block(1, 2, 2) + "worker_logs: shard.log\n"
+                (self.root / "shard.log").write_text(totals_block(1, 1 if altered else 2, 2))
+            if profile == "check":
+                origin = "b" if altered else "a"
+                log = ("--- GDScript warnings ---\n"
+                       f"res://src/{origin}.gd:9 same warning\nGDSCRIPT_WARNINGS: 1\n")
+            if profile == "shutdown" and not altered:
+                report = "=== Leaked instances (by class) ==="
+            (self.root / "report.txt").write_text(report)
+            (self.root / "result.log").write_text(log)
+            output = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT.with_name("pi_evidence.py")), "run", task, profile,
+                 "--profile", profile, "--scope", "src", "--", *argv],
+                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(output.returncode, expected, output.stdout + output.stderr)
+
+        record("reference", "check", False, 2)
+        self.task_cli("start", "linked", "--plan", str(plan))
+        self.task_cli("wait", "linked")
+        sid = self.manifest("linked")["workers"]["w"]["session_id"]
+        for profile in profiles:
+            record(sid, profile, True, 2 if profile == "check" else 1)
+        output = self.task_cli("verify", "linked", expected=1)
+        for detail in ("3 fail", "worker totals sum", "new=1 resolved=1", "shutdown report header missing"):
+            self.assertIn(detail, output)
+        self.assertIn("report=complete evidence=fail", self.task_cli("report", "linked"))
+        self.decide(1, "--ack-review")
+        for profile in profiles:
+            record(sid, profile, False, 2 if profile == "check" else 0)
+        self.assertIn("2 pass, 1 review, 0 fail", self.task_cli("verify", "linked", expected=2))
+        self.decide(0, "--ack-review")
+
     def test_same_label_isolated_by_worker_and_checkout_lock(self) -> None:
         (self.root / "src").mkdir()
         check = dict(labels=["unit"], argv=["echo", "ok"], scopes=["src"], baseline=None)

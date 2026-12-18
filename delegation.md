@@ -20,7 +20,9 @@ responsibility for correctness and ask the user about material ambiguities.
   `pi-task decide NAME WORKER accepted|changes_requested --reason TEXT`.
   Recheck after every follow-up. Process completion alone proves no claim.
   Require an independent reference and deliberate mismatch for differential
-  tests. Rerun affected checks and run combined checks once work settles.
+  tests. For reproducible fixes, pin a buggy commit, implementation files,
+  focused test and expected assertion in a regression check. Inspect both
+  runs. Rerun affected checks and run combined checks once work settles.
   Report commands, exits, totals, warnings, gaps and evidence paths.
 - Return incomplete work with specific evidence. Stop and notify the
   user if handoffs remain unreliable or require substantial duplicate work.

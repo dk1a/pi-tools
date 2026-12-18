@@ -122,6 +122,138 @@ class EvidenceTests(unittest.TestCase):
     def evidence(self, task: str = "task", label: str = "label", number: int = 1) -> dict:
         return json.loads((self.attempt(task, label, number) / "evidence.json").read_text(encoding="utf-8"))
 
+    def regression_fixture(self) -> str:
+        def git(*args: str) -> str:
+            return subprocess.check_output(["git", "-c", "user.name=fixture", "-c", "user.email=a@example.org",
+                                            "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null",
+                                            *args], cwd=self.tmp, text=True).strip()
+        git("init", "-q")
+        self.write("app.py", "value = 1\n")
+        git("add", "app.py")
+        git("commit", "-qm", "old")
+        self.write("app.py", "value = 2\n")
+        self.write("test_app.py", """\
+            import unittest
+            from pathlib import Path
+            import app
+            class Case(unittest.TestCase):
+                def test_value(self):
+                    self.assertFalse(Path("generated").exists())
+                    Path("generated").touch()
+                    self.assertEqual(app.value, 2, "stale value")
+        """)
+        return git("rev-parse", "HEAD")
+
+    def regression_args(self, base: str, failure: str = "stale value") -> list[str]:
+        return ["run", "task", "label", "--regression", base, "--implementation", "app.py",
+                "--scope", "app.py", "--scope", "test_app.py", "--test", "test_value",
+                "--failure", failure, "--", sys.executable, "-B", "-m", "unittest", "-v", "test_app"]
+
+    def test_real_regression_isolated_and_pinned(self) -> None:
+        base = self.regression_fixture()
+        index = (self.tmp / ".git/index").read_bytes()
+        args = self.regression_args(base)
+        result = self.run_cli(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("red exit=1 (1/1 failed), green (0/1 failed)", result.stdout)
+        self.assertEqual((self.tmp / ".git/index").read_bytes(), index)
+        self.assertEqual((self.tmp / "app.py").read_text(), "value = 2\n")
+        self.assertFalse((self.tmp / "generated").exists())
+        self.assertEqual(self.run_cli("verify", "task", "label").returncode, 0)
+        red = self.attempt() / "red_command.log"
+        self.assertIn("AssertionError: 1 != 2", red.read_text())
+        self.assertIn("OK", (self.attempt() / "command.log").read_text())
+        check = dict(task="task", label="label", scopes=["app.py", "test_app.py"], baseline=None,
+                     argv=args[args.index("--") + 1:], suites={"kind": "unittest", "totals": {"tests": 1}},
+                     regression=dict(runner="unittest", implementation=["app.py"], base=base,
+                                     test="test_value", failure="stale value"))
+        def batch() -> subprocess.CompletedProcess[str]:
+            self.write("checks.json", json.dumps({"schema": 1, "checks": [check]}))
+            return self.run_cli("batch", "checks.json")
+        self.assertEqual(batch().returncode, 0)
+        check["regression"]["failure"] = "other"
+        self.assertIn("regression specification mismatch", batch().stdout)
+        evidence = self.evidence()
+        path = self.attempt() / "evidence.json"
+        path.write_text(json.dumps(dict(evidence, red_sources={"app.py": "0" * 64})))
+        self.assertIn("differ from pinned Git base", self.run_cli("verify", "task", "label").stdout)
+        # Even with matching log hashes, the verifier must reparse the assertion.
+        red.write_text(red.read_text().replace("stale value", "other"))
+        evidence["manifest"][red.name] = hashlib.sha256(red.read_bytes()).hexdigest()
+        evidence["logs"][-1]["sha256"] = evidence["manifest"][red.name]
+        path.write_text(json.dumps(evidence))
+        verify = self.run_cli("verify", "task", "label")
+        self.assertEqual(verify.returncode, 1)
+        self.assertIn("expected the named unittest assertion", verify.stdout)
+
+    def test_regression_false_positives(self) -> None:
+        base = self.regression_fixture()
+        args = self.regression_args(base)
+        for test_body in ("pass", "import nonexistent_dependency", "self.skipTest('no')",
+                          "self.assertEqual(app.value, 2, 'other')", "self.fail('stale value')"):
+            self.write("test_app.py", "import unittest, app\nclass T(unittest.TestCase):\n"
+                       f"    def test_value(self): {test_body}\n")
+            result = self.run_cli(*args)
+            self.assertEqual(result.returncode, 1, (test_body, result.stdout, result.stderr))
+            self.assertIn("FAIL", result.stdout)
+        self.write("test_app.py", "import unittest\n")
+        self.assertIn("expected one verbose unittest", self.run_cli(*args).stdout)
+        self.write("app.py", "value = 1\n")
+        self.assertIn("unchanged from base", self.run_cli(*args).stderr)
+        self.assertEqual(self.run_cli("verify", "task", "label").returncode, 1)
+
+    def test_regression_refuses_unsafe_inputs(self) -> None:
+        base = self.regression_fixture()
+        args = self.regression_args(base)
+        for option, value in (("--implementation", "../escape"), ("--implementation", "outside.py"),
+                              ("--regression", "HEAD"), ("--failure", "")):
+            bad = list(args)
+            bad[bad.index(option) + 1] = value
+            self.assertEqual(self.run_cli(*bad).returncode, 1)
+        (self.tmp / "link").symlink_to(self.tmp / "app.py")
+        self.assertIn("unsafe regression input", self.run_cli(*args[:3], "--scope", ".", *args[3:]).stderr)
+        self.write("test_app.py", "from pathlib import Path\nPath('app.py').write_text('changed')\n")
+        self.assertIn("fixture input changed", self.run_cli(*args).stderr)
+        self.assertEqual((self.tmp / "app.py").read_text(), "value = 2\n")
+
+    def test_gut_regression_rejects_wrong_cause_and_inconsistent_shards(self) -> None:
+        base = self.regression_fixture()
+        red = "* test_value\n[Failed]: stale value\n" + totals_block(1, 1, 1, failing=1,
+                                                                    marker="---- 1 tests failed ----")
+        green = "* test_value\n" + totals_block(1, 1, 1)
+        args = self.regression_args(base)
+        args = args[:args.index("--")] + ["--profile", "gut", "--", sys.executable, "test_app.py"]
+        def pair(before: str, after: str, shard: str | None = None) -> subprocess.CompletedProcess[str]:
+            self.write("test_app.py", f"""\
+                from pathlib import Path
+                import app
+                old = app.value == 1
+                code = int(old)
+                log = {before!r} if old else {after!r}
+                Path("out.log").write_text(log + "worker_logs: shard.log\\n")
+                Path("shard.log").write_text(({shard!r} or log) if old else log)
+                print("EXIT:", code)
+                print("LOG:", Path("out.log").resolve())
+                raise SystemExit(code)
+            """)
+            return self.run_cli(*args)
+        valid = pair(red, green)
+        self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+        self.assertEqual(self.run_cli("verify", "task", "label").returncode, 0)
+        self.assertFalse((self.tmp / "out.log").exists())
+        for before, after, shard in (
+            (red.replace("test_value", "test_other"), green, None),
+            (red.replace("stale value", "unrelated"), green, None),
+            ("SCRIPT ERROR: Parse Error: bad\n" + red, green, None),
+            (red, green.replace("test_value", "test_other"), None),
+            (red, green + green, None),
+            (red, green, green),
+            (red, "* test_value\n" + totals_block(1, 0, 0), None),
+        ):
+            result = pair(before, after, shard)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(self.run_cli("verify", "task", "label").returncode, 1)
+
     def test_generic_clean_verify_newest_and_no_suite_claim(self) -> None:
         cmd = [sys.executable, "-c", "print('hello')"]
         result = self.run_cli("run", "task", "label", "--", *cmd)

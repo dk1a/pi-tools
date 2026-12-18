@@ -515,6 +515,10 @@ def _build_prompt(
             "your session ID, the exact argv and applicable profile, scopes and non-secret env.",
             json.dumps(worker["checks"]),
         ])
+        if any("regression" in check or "labels" in check for check in worker["checks"]):
+            lines.append("For a regression specification use --regression BASE --implementation FILE "
+                         "(repeat per file) --test NAME --failure TEXT, adding --profile gut for GUT. "
+                         "Both fixtures use only the declared scopes. Use the new test in both.")
     lines.extend([
         "", "End with exactly one final line (no code fence, at most 8192 characters):",
         'PI_TASK_REPORT {"outcome":"complete","summary":"result","changed":[],"labels":[],"remaining":[]}',
@@ -704,6 +708,7 @@ def _refresh_checks(root: Path, task_dir: Path, manifest: dict[str, Any],
             "checks": [
                 {"issues": [issue[:240] for issue in row["issues"][:3]],
                  "scopes": row["scopes"]["status"],
+                 "regression": (row.get("summary") or {}).get("regression"),
                  **{key: row.get(key) for key in
                     ("label", "attempt", "status", "exit", "sha256", "evidence", "totals")}}
                 for row in rows
@@ -1369,6 +1374,8 @@ def _render_handoff(root: Path, snapshot: dict[str, Any], existing_text: str) ->
                         f"attempt={check['attempt']} scopes={check['scopes']} "
                         f"totals={check['totals']} {check['evidence'] or ''}"
                     )
+                    if check.get("regression"):
+                        outcome_lines.append("    - Regression: " + _evidence().format_regression(check["regression"]))
                     for issue in check["issues"]:
                         outcome_lines.append("    - " + json.dumps(issue).replace("<", r"\u003c"))
                 if verification["markdown"]:

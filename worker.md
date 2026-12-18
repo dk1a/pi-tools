@@ -45,6 +45,11 @@ pi-evidence verify TASK_ID unit
   logs before shared paths are reused. Do not install tools on your own.
 - For differential tests use an independent reference, derive counts
   from observations and prove a deliberate mismatch is detected.
+- For a declared regression use `--regression COMMIT`, repeated
+  `--implementation FILE`, `--test NAME` and `--failure TEXT` with the
+  supplied scopes. Add `--profile gut` for GUT. Inspect both fixture logs.
+  Report setup failures or a failure on the wrong assertion as incomplete.
+  Never revert the shared checkout to reproduce the bug.
 
 ## Handoff
 

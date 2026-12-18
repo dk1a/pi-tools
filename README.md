@@ -238,6 +238,83 @@ buffers output and logs in memory, so use bounded, non-interactive
 commands. Do not nest invocations or hold the lock across interactive
 prompts.
 
+## Prove a regression test catches a bug
+
+For a focused bug fix, compare one named test against two implementations.
+Choose a known buggy commit before dispatch. Keep the test, runner and
+dependencies identical. Include them all in the scopes. Select only
+implementation files for replacement. This example assumes the bug is
+present at HEAD and the fix is in the working tree.
+
+```sh
+base=$(git rev-parse HEAD)
+pi-evidence run fix-42 reload --profile gut \
+  --scope project.godot --scope addons --scope src --scope tests --scope tools \
+  --regression "$base" --implementation src/hud.gd \
+  --test test_reload --failure "stale HUD value" \
+  -- ./tools/run_tests_local.sh --test res://tests/test_reload.gd
+pi-evidence verify fix-42 reload
+```
+
+Use a focused script that collects exactly one test. Repeat
+`--implementation` for a multi-file fix. Each path must be a regular file
+in the pinned commit and the current scopes. At least one must differ.
+The failure literal should identify the specific incorrect behavior.
+
+The runner copies scoped inputs, including untracked tests, into separate
+temporary projects. In the first (red), it reads the selected files from
+the Git commit. The second (green) uses current files. Both run the same
+argv with private home, temporary and XDG directories. The runner checks
+input hashes before and after, leaves the checkout and index alone, and
+archives both sets of logs under one attempt. Red logs use the `red_`
+prefix. Verification reparses both runs and checks the old source hashes
+against the local commit. Keep that commit available.
+
+- **GUT** requires the usual wrapper markers and a focused log with
+  `* test_reload` or `test_reload`, one script and one test. Red must exit
+  1 with one failing test, a `[Failed]:` line containing the literal, and
+  a failure footer. Green must exit 0 and pass. Missing summaries, skips,
+  unexpected diagnostics and inconsistent shard logs invalidate the pair.
+- **Python unittest** uses the same options without `--profile gut`.
+  Run `python3 -B -m unittest -v test_module.Case.test_method` and use
+  `--test test_method`. Red must exit 1 with one named failure and the
+  literal on the `AssertionError:` line. Green must report that test as
+  `ok` and exit 0. Use a single-line verbose test name.
+
+Use trusted commands with project-relative paths. These copies isolate
+ordinary file writes but cannot confine arbitrary processes or external
+services. The fixture skips Godot's `.godot` cache. Rebuild required
+imports inside each project. Avoid scopes containing symlinks, generated
+logs or unrelated private files. Paired runs do not support `--log`.
+Use ordinary checks for the combined suite and historical warning review.
+
+For `pi-task` writer checks or standalone batch expectations, include a
+`regression` object alongside `argv`, `scopes`, and `baseline`. Use the
+full commit ID and runner `gut` or `unittest`. For example, replace the
+illustrative hash below with the selected commit.
+
+```json
+{
+  "label": "reload",
+  "argv": ["./tools/run_tests_local.sh", "--test", "res://tests/test_reload.gd"],
+  "scopes": ["project.godot", "addons", "src", "tests", "tools"],
+  "regression": {
+    "base": "0123456789abcdef0123456789abcdef01234567",
+    "implementation": ["src/hud.gd"],
+    "runner": "gut",
+    "test": "test_reload",
+    "failure": "stale HUD value"
+  },
+  "suites": {"kind": "gut", "totals": {"tests": 1}},
+  "baseline": null
+}
+```
+
+The verifier rejects a green-only run or a different regression contract.
+The ordinary suite fields describe green. The regression summary records
+both outcomes. A historical diagnostic baseline remains an independent
+comparison and cannot supply the expected failing run.
+
 ## Verify a batch
 
 Capture the files and execution modes that matter to each check. Include

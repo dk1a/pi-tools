@@ -3,7 +3,9 @@
 
 Usage:
   pi_evidence.py run TASK LABEL [--profile P] [--log PATH]... [--require TEXT]...
-                 [--scope PATH]... [--env NAME]... -- COMMAND [ARG...]
+                 [--scope PATH]... [--env NAME]...
+                 [--regression COMMIT --implementation FILE ... --test NAME --failure TEXT]
+                 -- COMMAND [ARG...]
   pi_evidence.py verify TASK [LABEL ...]
   pi_evidence.py batch PLAN.json [--json] [--markdown PATH]
 """
@@ -16,9 +18,11 @@ import os
 import posixpath
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,7 +32,7 @@ SCHEMA = 2
 PROFILES = ("gut", "check", "shutdown")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ATTEMPT_RE = re.compile(r"^[0-9]+$")
-ARCHIVE_RE = re.compile(r"^(?:command|log_[0-9]{3}|worker_[0-9]{3})\.log$")
+ARCHIVE_RE = re.compile(r"^(?:red_)?(?:command|log_[0-9]{3}|worker_[0-9]{3})\.log$")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 TOTAL_ROW_RE = re.compile(r"^(Scripts|Tests|Passing Tests|Failing Tests|Risky/Pending|Asserts|"
                           r"Orphans|Errors|Warnings|Deprecated|Time)\s+(.+)$")
@@ -45,6 +49,7 @@ CATEGORY_ORDER = ("debugger_break", "script_error", "assertion", "error", "warni
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 EXCLUDED_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache"})
 EXCLUDED_FILE_SUFFIXES = (".pyc", ".pyo")
+FIXTURE_DIRS = ("HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME")
 MAX_SIGNATURE_EXCERPTS = 3
 MAX_EXCERPT_CHARS = 240
 MAX_DISPLAY_MESSAGE = 300
@@ -640,6 +645,109 @@ def _check_gut_summary(summary: dict[str, Any], label: str, log_name: str,
     return totals
 
 
+def _unittest_result(text: str, spec: dict[str, Any], red: bool, problems: list[str]) -> dict[str, int] | None:
+    side = "red" if red else "green"
+    test = re.escape(spec["test"])
+    end = "FAILED (failures=1)" if red else "OK"
+    status = "FAIL" if red else "ok"
+    events = re.findall(r"(?m)^(test\w+) \([^\n]+\) \.\.\. (.*)$", text)
+    if (re.findall(r"(?m)^Ran (\d+) tests? in ", text) != ["1"]
+            or not text.rstrip().endswith("\n" + end) or events != [(spec["test"], status)]):
+        problems.append(f"{side}: expected one verbose unittest {spec['test']} with result {status}")
+        return None
+    if red:
+        failures = re.findall(r"(?m)^AssertionError: (.*)$", text)
+        if (len(failures) != 1 or spec["failure"] not in failures[0]
+                or not re.search(rf"(?m)^FAIL: {test} \(", text)
+                or text.count("Traceback (most recent call last):") != 1):
+            problems.append("red: expected the named unittest assertion failure")
+    if (re.search(r"(?m)^(?:ERROR:|(?:Import|ModuleNotFound|Syntax|Indentation)Error:)", text)
+            or (not red and re.search(r"(?m)^(?:FAIL:|Traceback |AssertionError:)", text))):
+        problems.append(f"{side}: unittest setup or execution error")
+    return {"tests": 1, "passing_tests": int(not red), "failing_tests": int(red)}
+
+
+def _gut_regression(text: str, spec: dict[str, Any], red: bool, problems: list[str]) -> dict[str, int] | None:
+    side = "red" if red else "green"
+    summary = _parse_gut_summary(text)
+    totals = summary["totals"]
+    lines = [s.strip() for s in text.splitlines()]
+    rows = [m[1] for line in lines if (m := TOTAL_ROW_RE.match(line))]
+    if (lines.count("= Run Summary") != 1 or not summary["complete"] or summary["parse_errors"]
+            or len(rows) != len(set(rows))
+            or not totals or totals["tests"] != 1 or totals["scripts"] != 1
+            or totals["passing_tests"] != int(not red) or totals["failing_tests"] != int(red)
+            or totals["errors"] or totals["risky_pending"]):
+        problems.append(f"{side}: expected one GUT test with consistent totals and no errors or skips")
+    events = text.partition("= Run Summary")[0]
+    tests = re.findall(r"(?m)^\s*(?:\*\s+)?(test\w+)\s*$", events)
+    if tests != [spec["test"]]:
+        problems.append(f"{side}: expected only GUT test {spec['test']}")
+    failures = re.findall(r"(?im)^[ \t]*\[failed\]:?[ \t]*(.*)$", events)
+    if red:
+        if (len(failures) != 1 or spec["failure"] not in failures[0]
+                or events.find(spec["test"]) > events.lower().find("[failed]")
+                or "fail" not in (summary["final_marker"] or "").lower()):
+            problems.append("red: missing expected GUT assertion or failure marker")
+    elif failures or summary["final_marker"] != ALL_PASSED:
+        problems.append("green: expected GUT success without failures")
+    return totals
+
+
+def _check_regression(evidence: dict[str, Any], entries: list[tuple[str, dict[str, Any], str | None]],
+                      problems: list[str]) -> dict[str, Any] | None:
+    try:
+        records = evidence.get("scopes")
+        if not isinstance(records, list) or any(not isinstance(r, dict) or
+                not _valid_fingerprint(r.get("before")) or not isinstance(r.get("path"), str) for r in records):
+            raise EvidenceError("invalid regression scopes")
+        spec = _regression_spec(evidence["regression"], [r["path"] for r in records])
+        inputs = _fixture_inputs(records)
+    except EvidenceError as exc:
+        problems.append(str(exc))
+        return None
+    old = evidence.get("red_sources")
+    if (not isinstance(old, dict) or set(old) != set(spec["implementation"])
+            or not old.keys() <= inputs.keys()
+            or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in old.values())
+            or all(inputs[p].startswith(f"f:{digest}:") for p, digest in old.items())):
+        problems.append("missing or unchanged regression implementation")
+    if (evidence.get("profile") or "unittest") != spec["runner"]:
+        problems.append("regression runner mismatch")
+    if type(evidence.get("red_exit")) is not int or evidence["red_exit"] != 1:
+        problems.append(f"red: expected failure exit 1, got {evidence.get('red_exit')}")
+    result = {"test": spec["test"], "base": spec["base"], "red_exit": evidence.get("red_exit"),
+              "failure": spec["failure"]}
+    for side, prefix in (("red", "red_"), ("green", "")):
+        red = side == "red"
+        commands = [strip_ansi(t) for k, _, t in entries if k == prefix + "command" and t]
+        if len(commands) != 1:
+            problems.append(f"{side}: missing or duplicate command log")
+            continue
+        command = commands[0]
+        if spec["runner"] == "unittest":
+            totals = _unittest_result(command, spec, red, problems)
+        else:
+            logs = [strip_ansi(t) for k, _, t in entries if k == prefix + "profile" and t]
+            workers = [strip_ansi(t) for k, _, t in entries if k == prefix + "worker" and t]
+            exits = [int(m[1]) for line in command.splitlines() if (m := EXIT_RE.match(line))]
+            if (len(logs) != 1 or exits != [int(red)]
+                    or sum(bool(LOG_RE.match(line)) for line in command.splitlines()) != 1):
+                problems.append(f"{side}: invalid GUT wrapper markers or log")
+                continue
+            totals = _gut_regression(logs[0], spec, red, problems)
+            if not workers and re.search(r"(?m)^\s*worker_logs:", command + "\n" + logs[0]):
+                problems.append(f"{side}: GUT worker logs missing")
+            if workers and (len(workers) != 1 or _gut_regression(workers[0], spec, red, problems) != totals):
+                problems.append(f"{side}: GUT shard totals differ from parent")
+            for text in [command, *logs, *workers]:
+                if any(_categories(line) or "Parse Error:" in line for line in text.splitlines()):
+                    problems.append(f"{side}: unexpected diagnostics in regression output")
+                    break
+        result[side] = totals
+    return result
+
+
 def _analyze(attempt_dir: Path, evidence: dict[str, Any]) -> dict[str, Any]:
     problems: list[str] = []
     exit_code = evidence.get("exit")
@@ -712,7 +820,7 @@ def _analyze(attempt_dir: Path, evidence: dict[str, Any]) -> dict[str, Any]:
         problems.append("profile log empty")
     explicit_items = [(entry, text) for kind, entry, text in entries if kind == "explicit" and text is not None]
     worker_items = [(entry, text) for kind, entry, text in entries if kind == "worker"]
-    all_texts = [command_text] + [text for _kind, _entry, text in entries if text is not None]
+    all_texts = [text for kind, _, text in entries if text is not None and not kind.startswith("red_")]
     for requirement in requires:
         if not any(requirement in text for text in all_texts if text):
             problems.append(f"required text not found: {requirement}")
@@ -757,12 +865,22 @@ def _analyze(attempt_dir: Path, evidence: dict[str, Any]) -> dict[str, Any]:
     _validate_scope_metadata(evidence, problems)
     _validate_env_metadata(evidence, problems)
 
+    paired = None
+    if "regression" in evidence:
+        paired = _check_regression(evidence, entries, problems)
+        if paired and profile is None:
+            totals = paired.get("green")
+    elif any(k.startswith("red_") for k, _, _ in entries):
+        problems.append("unexpected regression logs")
+    summary = {"kind": profile or "generic", "parsed": profile == "gut" and totals is not None}
+    if paired:
+        summary.update(kind=profile or "unittest", parsed=totals is not None, regression=paired)
     diagnostics = collector.to_dict()
     return {
         "totals": totals, "worker_totals": worker_totals, "diagnostics": diagnostics,
         "problems": problems,
         "verdict": "fail" if problems else ("review" if diagnostics["total"] > 0 else "pass"),
-        "summary": {"kind": profile or "generic", "parsed": profile == "gut" and totals is not None},
+        "summary": summary,
     }
 
 
@@ -783,9 +901,9 @@ def _attempt_numbers(label_dir: Path) -> list[int]:
     return sorted(numbers)
 
 
-def _run_process(command: list[str], root: Path) -> tuple[int, bytes]:
+def _run_process(command: list[str], root: Path, *, env: dict[str, str] | None = None) -> tuple[int, bytes]:
     try:
-        completed = subprocess.run(command, cwd=str(root), shell=False, stdout=subprocess.PIPE,
+        completed = subprocess.run(command, cwd=str(root), env=env, shell=False, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, check=False)
         return int(completed.returncode), completed.stdout or b""
     except OSError as exc:
@@ -802,6 +920,8 @@ def _print_report(stream: TextIO, *, task: str, label: str, attempt: str, verdic
         summary = analysis.get("summary") or {"kind": "generic", "parsed": False}
         suffix = "(parsed totals)" if summary.get("parsed") else "(no parsed suite totals)"
         print(f"  summary: {summary.get('kind')} {suffix}", file=stream)
+        if summary.get("regression"):
+            print("  regression: " + format_regression(summary["regression"]), file=stream)
         totals = analysis.get("totals")
         if isinstance(totals, dict):
             print("  totals: " + " ".join(f"{k}={v}" for k, v in totals.items()), file=stream)
@@ -836,9 +956,160 @@ def _copy_log(root: Path, attempt_dir: Path, manifest: dict[str, str], archive: 
     return entry
 
 
+def _regression_spec(raw: Any, scopes: list[str] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != {"base", "implementation", "test", "failure", "runner"}:
+        raise EvidenceError("regression requires base, implementation, test, failure and runner")
+    if not isinstance(raw["base"], str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", raw["base"]):
+        raise EvidenceError("regression base must be a full Git commit ID")
+    if raw["runner"] not in ("gut", "unittest"):
+        raise EvidenceError("regression runner must be gut or unittest")
+    if not isinstance(raw["test"], str) or not re.fullmatch(r"test[_a-zA-Z0-9]+", raw["test"]):
+        raise EvidenceError("regression needs a single test method name")
+    failure = raw["failure"]
+    if not isinstance(failure, str) or not failure.strip() or not failure.isprintable():
+        raise EvidenceError("regression needs a nonempty single-line failure literal")
+    files = raw["implementation"]
+    if not isinstance(files, list) or not files or not scopes:
+        raise EvidenceError("regression requires implementation files and input scopes")
+    for path in files:
+        if (_normalize_rel_path(path, "implementation") != path or path == "."
+                or not path.isprintable() or files.count(path) != 1):
+            raise EvidenceError(f"invalid or duplicate implementation file: {path}")
+        if not any(s == "." or s == path or path.startswith(s + "/") for s in scopes):
+            raise EvidenceError(f"implementation outside regression scopes: {path}")
+    return raw
+
+
+def _old_sources(root: Path, spec: dict[str, Any]) -> dict[str, bytes]:
+    def git(*args: str) -> bytes:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env["GIT_NO_LAZY_FETCH"] = "1"
+        result = subprocess.run(["git", "--no-replace-objects", "--literal-pathspecs", *args],
+                                cwd=root, capture_output=True, env=env)
+        if result.returncode:
+            raise EvidenceError(f"cannot read local Git base: {result.stderr.decode(errors='replace')[:240]}")
+        return result.stdout
+
+    base = spec["base"]
+    if git("cat-file", "-t", base).strip() != b"commit":
+        raise EvidenceError("regression base must identify a commit")
+    old = {}
+    for path in spec["implementation"]:
+        entry = git("ls-tree", "-z", base, "--", path)
+        header, _, name = entry.partition(b"\t")
+        if not header.startswith((b"100644 blob ", b"100755 blob ")) or name != os.fsencode(path) + b"\0":
+            raise EvidenceError(f"missing or non-regular implementation at base: {path}")
+        old[path] = git("cat-file", "blob", header.split()[2].decode("ascii"))
+    return old
+
+
+def _fixture_inputs(records: list[dict[str, Any]]) -> dict[str, str]:
+    inputs = {}
+    for record in records:
+        for path, fingerprint in record["before"]["entries"].items():
+            parts = path.split("/")
+            if ".godot" in parts:
+                continue  # each fixture rebuilds its own imports
+            if not fingerprint.startswith("f:") or ".git" in parts:
+                raise EvidenceError(f"unsafe regression input (expected regular file): {path}")
+            inputs[path] = fingerprint
+    return inputs
+
+
+def _check_fixture_files(project: Path, expected: dict[str, str]) -> None:
+    for path, fingerprint in expected.items():
+        _, source, kind = _resolve_scope(project, path)
+        if kind != "file":
+            raise EvidenceError(f"fixture input is no longer a file: {path}")
+        digest, size = _hash_regular_file(source)
+        if f"f:{digest}:{size}" != fingerprint:
+            raise EvidenceError(f"regression fixture input changed: {path}")
+
+
+def _fixture_run(root: Path, attempt_dir: Path, command: list[str], profile: str | None,
+                 inputs: dict[str, str], overlay: dict[str, bytes], prefix: str) -> dict[str, Any]:
+    """Copy only snapshotted regular files. Do not reuse outputs, caches or hard links."""
+    with tempfile.TemporaryDirectory(prefix="pi-regression-") as folder:
+        scratch = Path(folder).resolve()
+        if scratch.is_relative_to(root):
+            raise EvidenceError("regression temporary directory must be outside the checkout")
+        project = scratch / "project"
+        project.mkdir()
+        expected = {}
+        for path, fingerprint in inputs.items():
+            dst = project / path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if path in overlay:
+                data = overlay[path]
+                dst.write_bytes(data)
+                fingerprint = f"f:{_sha256(data)}:{len(data)}"
+            else:
+                shutil.copyfile(root / path, dst, follow_symlinks=False)
+            if dst.is_symlink():
+                raise EvidenceError(f"regression input changed to a symlink: {path}")
+            dst.chmod(0o700 if (root / path).stat().st_mode & 0o111 else 0o600)
+            expected[path] = fingerprint
+        _check_fixture_files(project, expected)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "PYTHONPATH"}
+        env["PWD"] = str(project)
+        for key in FIXTURE_DIRS:
+            (scratch / key).mkdir()
+            env[key] = str(scratch / key)
+        result = _capture_run(project, attempt_dir, command, profile, [], prefix=prefix, env=env)
+        _check_fixture_files(project, expected)
+        for log in result["logs"]:
+            if log["source"] in inputs:
+                raise EvidenceError(f"regression log was a pre-existing input: {log['source']}")
+        return result
+
+
+def _capture_run(root: Path, attempt_dir: Path, command: list[str], profile: str | None,
+                 baselines: list[tuple[str, Any]], *, prefix: str = "",
+                 env: dict[str, str] | None = None) -> dict[str, Any]:
+    exit_code, command_bytes = _run_process(command, root, env=env)
+    archive = prefix + "command.log"
+    _write_exclusive(attempt_dir / archive, command_bytes)
+    manifest = {archive: _sha256(command_bytes)}
+    command_text = command_bytes.decode("utf-8", errors="replace")
+    logs: list[dict[str, Any]] = [{"kind": "command", "source": None, "archived": archive,
+                                   "sha256": manifest[archive], "error": None}]
+    log_counter = 0
+    for raw, baseline in baselines:
+        def fresh(resolved: Path, expected: Any = baseline) -> None:
+            if expected is not None and _log_signature(resolved) == expected:
+                raise EvidenceError("log was not new or updated")
+        entry = _copy_log(root, attempt_dir, manifest, f"{prefix}log_{log_counter:03d}.log", raw, "explicit", fresh)
+        log_counter += int(entry["archived"] is not None)
+        logs.append(entry)
+    profile_text: str | None = None
+    if profile is not None:
+        log_marker = _parse_markers(command_text, profile)["log_marker"]
+        if log_marker is not None:
+            entry = _copy_log(root, attempt_dir, manifest, f"{prefix}log_{log_counter:03d}.log", log_marker, "profile")
+            if entry["archived"] is not None:
+                log_counter += 1
+                profile_text = _archived_text(attempt_dir, entry["archived"])
+            logs.append(entry)
+    if profile == "gut":
+        worker_raws: list[str] = []
+        for scan in (command_text, profile_text or ""):
+            for line in strip_ansi(scan).splitlines():
+                match = re.match(r"^\s*worker_logs:\s*(.+?)\s*$", line)
+                if match is not None:
+                    for raw in (item.strip() for item in match.group(1).split(",")):
+                        if raw and raw not in worker_raws:
+                            worker_raws.append(raw)
+        for worker_index, raw in enumerate(worker_raws):
+            logs.append(_copy_log(root, attempt_dir, manifest, f"{prefix}worker_{worker_index:03d}.log", raw, "worker"))
+    for log in logs:
+        log["kind"] = prefix + log["kind"]
+    return {"manifest": manifest, "logs": logs, "exit": exit_code}
+
+
 def run_command(root: Path, task: str, label: str, option_logs: list[str], profile: str | None,
                 requires: list[str], command: list[str], *, scopes: list[str] | None = None,
-                env_names: list[str] | None = None, out: TextIO = sys.stdout) -> int:
+                env_names: list[str] | None = None, regression: dict[str, Any] | None = None,
+                out: TextIO = sys.stdout) -> int:
     root = root.resolve(strict=True)
     _validate_name(task, "task")
     _validate_name(label, "label")
@@ -851,6 +1122,15 @@ def run_command(root: Path, task: str, label: str, option_logs: list[str], profi
         if rel in scope_paths:
             raise EvidenceError(f"duplicate scope: {raw}")
         scope_paths.append(rel)
+    if regression is not None:
+        _regression_spec(regression, scope_paths)
+        if option_logs or profile not in (None, "gut") or (profile or "unittest") != regression["runner"]:
+            raise EvidenceError("regression supports unittest or --profile gut without --log")
+        if any(str(root) in arg for arg in command):
+            raise EvidenceError("use fixture-relative argv instead of absolute checkout paths")
+        for key in env_names or []:
+            if key in (*FIXTURE_DIRS, "PWD", "PYTHONPATH") or key.startswith("GIT_"):
+                raise EvidenceError(f"cannot record fixture-managed environment variable: {key}")
     env_records = _capture_env(list(env_names or []))
     with _checkout_lock(root):
         baselines = [(raw, _log_signature(path) if path.exists() else None)
@@ -867,50 +1147,36 @@ def run_command(root: Path, task: str, label: str, option_logs: list[str], profi
         attempt_dir = label_dir / attempt_name
         attempt_dir.mkdir(exist_ok=False)
         started_ns = time.time_ns()
-        exit_code, command_bytes = _run_process(list(command), root)
+        if regression is None:
+            captured = _capture_run(root, attempt_dir, command, profile, baselines)
+        else:
+            try:
+                inputs = _fixture_inputs(scope_records)
+                old = _old_sources(root, regression)
+                if not old.keys() <= inputs.keys():
+                    raise EvidenceError("regression implementation missing from current input files")
+                if all(inputs[k] == f"f:{_sha256(v)}:{len(v)}" for k, v in old.items()):
+                    raise EvidenceError("regression implementation unchanged from base")
+                red = _fixture_run(root, attempt_dir, command, profile, inputs, old, "red_")
+                captured = _fixture_run(root, attempt_dir, command, profile, inputs, {}, "")
+            except OSError as exc:
+                raise EvidenceError(f"cannot prepare regression fixtures: {exc}") from exc
+            captured["logs"].extend(red["logs"])
+            captured["manifest"].update(red["manifest"])
+            captured["regression"] = regression
+            captured["red_exit"] = red["exit"]
+            captured["red_sources"] = {k: _sha256(v) for k, v in old.items()}
+        exit_code = captured["exit"]
         for record in scope_records:
             try:
                 record["after"] = _snapshot_scope(root, record["path"])
             except EvidenceError as exc:
                 record["error"] = str(exc)
-        _write_exclusive(attempt_dir / "command.log", command_bytes)
-        manifest = {"command.log": _sha256(command_bytes)}
-        command_text = command_bytes.decode("utf-8", errors="replace")
-        logs: list[dict[str, Any]] = [{"kind": "command", "source": None, "archived": "command.log",
-                                       "sha256": manifest["command.log"], "error": None}]
-        log_counter = 0
-        for raw, baseline in baselines:
-            def fresh(resolved: Path, expected: Any = baseline) -> None:
-                if expected is not None and _log_signature(resolved) == expected:
-                    raise EvidenceError("log was not new or updated")
-            entry = _copy_log(root, attempt_dir, manifest, f"log_{log_counter:03d}.log", raw, "explicit", fresh)
-            log_counter += int(entry["archived"] is not None)
-            logs.append(entry)
-        profile_text: str | None = None
-        if profile is not None:
-            log_marker = _parse_markers(command_text, profile)["log_marker"]
-            if log_marker is not None:
-                entry = _copy_log(root, attempt_dir, manifest, f"log_{log_counter:03d}.log", log_marker, "profile")
-                if entry["archived"] is not None:
-                    log_counter += 1
-                    profile_text = _archived_text(attempt_dir, entry["archived"])
-                logs.append(entry)
-        if profile == "gut":
-            worker_raws: list[str] = []
-            for scan in (command_text, profile_text or ""):
-                for line in strip_ansi(scan).splitlines():
-                    match = re.match(r"^\s*worker_logs:\s*(.+?)\s*$", line)
-                    if match is not None:
-                        for raw in (item.strip() for item in match.group(1).split(",")):
-                            if raw and raw not in worker_raws:
-                                worker_raws.append(raw)
-            for worker_index, raw in enumerate(worker_raws):
-                logs.append(_copy_log(root, attempt_dir, manifest, f"worker_{worker_index:03d}.log", raw, "worker"))
         draft = {"schema": SCHEMA, "task": task, "label": label, "attempt": attempt_name,
                  "started_ns": started_ns,
-                 "command": list(command), "exit": exit_code, "profile": profile,
+                 "command": list(command), "profile": profile,
                  "requires": list(requires), "scopes": scope_records, "env": env_records,
-                 "manifest": manifest, "logs": logs}
+                 **captured}
         analysis = _analyze(attempt_dir, draft)
         _write_exclusive(attempt_dir / "evidence.json", (json.dumps({**draft, **analysis}, indent=2) + "\n").encode("utf-8"))
     _print_report(out, task=task, label=label, attempt=attempt_name, verdict=analysis["verdict"],
@@ -1101,8 +1367,8 @@ def _normalize_plan_env(raw: Any, where: str) -> dict[str, Any]:
 
 
 PLAN_TOP_KEYS = {"schema", "checks"}
-PLAN_CHECK_KEYS = {"task", "label", "labels", "argv", "suites", "coverage", "scopes", "env", "baseline"}
-PLAN_OVERRIDE_KEYS = {"label", "argv", "suites", "coverage", "scopes", "env", "baseline"}
+PLAN_CHECK_KEYS = {"task", "label", "labels", "argv", "suites", "coverage", "scopes", "env", "baseline", "regression"}
+PLAN_OVERRIDE_KEYS = PLAN_CHECK_KEYS - {"task", "labels"}
 
 
 def _normalize_check(task: str, label: str, entry: dict[str, Any]) -> dict[str, Any]:
@@ -1112,13 +1378,15 @@ def _normalize_check(task: str, label: str, entry: dict[str, Any]) -> dict[str, 
         raise EvidenceError(f"plan {where}: argv must be a non-empty list of strings")
     if "baseline" not in entry:
         raise EvidenceError(f"plan {where}: missing explicit baseline (use null for none)")
+    scopes = _normalize_plan_scopes(entry["scopes"], where) if "scopes" in entry else None
     return {
         "task": task,
         "label": label,
         "argv": list(argv),
         "suites": _normalize_suites(entry.get("suites"), where) if "suites" in entry else None,
         "coverage": _normalize_coverage(entry.get("coverage"), where) if "coverage" in entry else None,
-        "scopes": _normalize_plan_scopes(entry["scopes"], where) if "scopes" in entry else None,
+        "scopes": scopes,
+        "regression": _regression_spec(entry["regression"], scopes) if "regression" in entry else None,
         "env": _normalize_plan_env(entry["env"], where) if "env" in entry else None,
         "baseline": _normalize_baseline(entry["baseline"], where),
     }
@@ -1589,6 +1857,8 @@ def _compare_baseline(current_evidence: dict[str, Any], current_analysis: dict[s
         issues.append(f"parsed state differs: {bool(bsum.get('parsed'))} != {bool(csum.get('parsed'))}")
     if current_evidence.get("command") != baseline_evidence.get("command"):
         issues.append("command differs")
+    if current_evidence.get("regression") != baseline_evidence.get("regression"):
+        issues.append("regression specification differs")
     if ("scopes" in current_evidence) != ("scopes" in baseline_evidence):
         issues.append("scope metadata presence differs")
     c_scopes, b_scopes = current_evidence.get("scopes"), baseline_evidence.get("scopes")
@@ -1654,6 +1924,8 @@ def _batch_check(root: Path, check: dict[str, Any], *, since_ns: int | None = No
         payload["issues"].append(str(exc))
         return payload
     evidence, analysis = result["evidence"], result["analysis"]
+    if evidence.get("regression") != check["regression"]:
+        fail_issues.append("regression specification mismatch")
     if since_ns is not None:
         started = evidence.get("started_ns")
         if type(started) is not int or started < since_ns:
@@ -1797,6 +2069,14 @@ def _short_value(value: Any, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+def format_regression(pair: dict[str, Any]) -> str:
+    def count(side: str) -> str:
+        totals = pair.get(side) or {}
+        return f"{totals.get('failing_tests', '?')}/{totals.get('tests', '?')} failed"
+    return (f"{pair['test']} base={pair['base']} red exit={pair['red_exit']} "
+            f"({count('red')}), green ({count('green')})")
+
+
 def _batch_markdown(result: dict[str, Any]) -> str:
     lines = ["# Evidence batch report", "", f"Plan: `{result['plan']}`",
              f"Status: **{result['status'].upper()}**", "",
@@ -1825,6 +2105,8 @@ def _batch_markdown(result: dict[str, Any]) -> str:
                       f"- Command: `{_short_value(check.get('command'), 240)}` (argv match: {check['argv_match']})"])
         if check.get("summary"):
             lines.append(f"- Suite: `{check['summary'].get('kind')}` parsed={check['summary'].get('parsed')}")
+            if check["summary"].get("regression"):
+                lines.append("- Regression: " + format_regression(check["summary"]["regression"]))
         if isinstance(check.get("totals"), dict):
             lines.append("- Totals: " + ", ".join(f"{k}={v}" for k, v in check["totals"].items()))
         baseline = check.get("baseline")
@@ -1961,6 +2243,8 @@ def print_batch_summary(stream: TextIO, result: dict[str, Any]) -> None:
               f"recurring={counts['recurring']}/new={counts['new']}/resolved={counts['resolved']}", file=stream)
         if check.get("evidence"):
             print(f"  evidence: {check['evidence']}", file=stream)
+        if (check.get("summary") or {}).get("regression"):
+            print("  regression: " + format_regression(check["summary"]["regression"]), file=stream)
         if check.get("baseline"):
             baseline = check["baseline"]
             print(f"  baseline: {baseline['task']}/{baseline['label']}/{baseline['attempt']} "
@@ -2089,12 +2373,16 @@ def _inspect_attempt(root: Path, task: str, label: str, attempt_name: str, attem
     if not isinstance(logs, list):
         extra.append("evidence logs is missing or invalid")
     else:
-        worker_index = 0
+        worker_index = {"": 0, "red_": 0}
         for index, entry in enumerate(logs):
             if not isinstance(entry, dict):
                 extra.append(f"log entry {index} is invalid")
                 continue
             kind = entry.get("kind")
+            prefix = "red_" if isinstance(kind, str) and kind.startswith("red_") else ""
+            if prefix:
+                kind = kind.removeprefix(prefix)
+                _flag(extra, "regression" not in evidence or kind == "explicit", "unexpected red log")
             _flag(extra, kind not in ("command", "explicit", "profile", "worker"), f"log entry {index} has invalid kind")
             archived = entry.get("archived")
             if archived is not None:
@@ -2106,19 +2394,26 @@ def _inspect_attempt(root: Path, task: str, label: str, attempt_name: str, attem
                 _flag(extra, archived not in manifest, f"manifest missing archived log entry: {archived}")
                 _flag(extra, entry.get("sha256") != valid_manifest.get(archived),
                       f"log entry {index} sha256 does not match manifest")
-                if kind == "worker" and archived != f"worker_{worker_index:03d}.log":
-                    extra.append(f"worker log {worker_index} archived filename mismatch")
-                elif kind == "command" and archived != "command.log":
+                if kind == "worker" and archived != f"{prefix}worker_{worker_index[prefix]:03d}.log":
+                    extra.append(f"worker log {worker_index[prefix]} archived filename mismatch")
+                elif kind == "command" and archived != prefix + "command.log":
                     extra.append("command log must be command.log")
-                elif kind in ("explicit", "profile") and not archived.startswith("log_"):
+                elif kind in ("explicit", "profile") and not archived.startswith(prefix + "log_"):
                     extra.append(f"log entry {index} archived filename mismatch")
             elif kind == "command":
                 extra.append("command output log entry is missing archived file")
             if kind == "worker":
-                worker_index += 1
+                worker_index[prefix] += 1
         _flag(extra, set(manifest.keys()) != expected_archived, "manifest entries do not match archived log entries")
 
     analysis = _analyze(attempt_dir, evidence)
+    if analysis["summary"].get("regression") and not analysis["problems"]:
+        try:
+            old = _old_sources(root, evidence["regression"])
+            if evidence["red_sources"] != {path: _sha256(data) for path, data in old.items()}:
+                extra.append("regression source hashes differ from pinned Git base")
+        except (OSError, EvidenceError) as exc:
+            extra.append(f"cannot verify regression base: {exc}")
     for key in ("totals", "worker_totals", "diagnostics", "problems", "verdict", "summary"):
         if evidence.get(key) != analysis[key]:
             extra.append(f"evidence {key} mismatch archived logs")
@@ -2187,7 +2482,8 @@ def main(argv: list[str] | None = None, *, out: TextIO = sys.stdout, err: TextIO
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
         print("usage:\n  pi_evidence.py run TASK LABEL [--profile P] [--log PATH]... "
-              "[--require TEXT]... [--scope PATH]... [--env NAME]... -- COMMAND [ARG...]\n"
+              "[--require TEXT]... [--scope PATH]... [--env NAME]... "
+              "[--regression COMMIT --implementation FILE ... --test NAME --failure TEXT] -- COMMAND [ARG...]\n"
               "  pi_evidence.py verify TASK [LABEL ...]\n"
               "  pi_evidence.py batch PLAN.json [--json] [--markdown PATH]",
               file=out if args else err)
@@ -2199,7 +2495,9 @@ def main(argv: list[str] | None = None, *, out: TextIO = sys.stdout, err: TextIO
             return 1
         task, label, index = args[1], args[2], 3
         profile, logs, requires, scopes, envs = None, [], [], [], []
-        option_names = ("--profile", "--log", "--require", "--scope", "--env")
+        pair_options = {"--regression": "base", "--test": "test", "--failure": "failure"}
+        pair: dict[str, Any] = {}
+        option_names = ("--profile", "--log", "--require", "--scope", "--env", "--implementation", *pair_options)
         while index < len(args) and args[index] != "--":
             token = args[index]
             if token in option_names:
@@ -2215,6 +2513,13 @@ def main(argv: list[str] | None = None, *, out: TextIO = sys.stdout, err: TextIO
                 return 1
             if option == "--profile":
                 profile = value
+            elif option == "--implementation":
+                pair.setdefault("implementation", []).append(value)
+            elif option in pair_options:
+                if pair_options[option] in pair:
+                    print(f"error: duplicate {option}", file=err)
+                    return 1
+                pair[pair_options[option]] = value
             elif option == "--log":
                 logs.append(value)
             elif option == "--scope":
@@ -2243,8 +2548,10 @@ def main(argv: list[str] | None = None, *, out: TextIO = sys.stdout, err: TextIO
             print(f"error: invalid profile: {profile}", file=err)
             return 1
         try:
+            if pair:
+                pair["runner"] = profile or "unittest"
             return run_command(root, task, label, logs, profile, requires, command,
-                               scopes=scopes, env_names=envs, out=out)
+                               scopes=scopes, env_names=envs, regression=pair or None, out=out)
         except EvidenceError as exc:
             print(f"error: {exc}", file=err)
             return 1
