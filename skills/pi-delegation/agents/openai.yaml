@@ -1,0 +1,5 @@
+interface:
+  display_name: "Pi Delegation"
+  short_description: "Delegate this task to DeepSeek through Pi"
+policy:
+  allow_implicit_invocation: false

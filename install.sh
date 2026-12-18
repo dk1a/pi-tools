@@ -7,7 +7,10 @@ dest="$HOME/.local/share/pi-tools"
 bin="$HOME/.local/bin"
 python3 -I -c 'import sys, fcntl; sys.exit("Python 3.11+ is required") if sys.version_info < (3, 11) else None'
 names="evidence usage task"
-files="README.md worker.md delegation.md pi_evidence.py pi_usage.py pi_task.py"
+skill=skills/pi-delegation
+dirs="skills $skill $skill/agents"
+files="README.md worker.md delegation.md godot-project.md pi_evidence.py pi_usage.py pi_task.py
+       $skill/SKILL.md $skill/agents/openai.yaml"
 launcher() {
     cat <<LAUNCH
 #!/bin/sh
@@ -26,15 +29,23 @@ if [ "$#" = 1 ] && [ "$1" = --upgrade ]; then
             exit 1
         fi
     done
+    for dir in $dirs; do
+        path="$dest/$dir"
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+            echo "Unexpected directory type at $path" >&2
+            exit 1
+        fi
+    done
     backup=$(mktemp -d "$dest/backup.XXXXXXXX")
     echo "Backing up previous scripts and docs in $backup"
+    mkdir -p "$backup/$skill/agents"
     for file in $files; do
         path="$dest/$file"
         if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
             echo "Unexpected file type at $path" >&2
             exit 1
         fi
-        if [ -f "$path" ]; then cp -p "$path" "$backup/"; fi
+        if [ -f "$path" ]; then cp -p "$path" "$backup/$file"; fi
     done
 elif [ "$#" = 0 ]; then
     for path in "$dest" "$bin/pi-evidence" "$bin/pi-usage" "$bin/pi-task"; do
@@ -49,7 +60,8 @@ else
     echo "Usage: sh install.sh [--upgrade]" >&2
     exit 2
 fi
-install -m 600 $files "$dest/"
+mkdir -p "$dest/$skill/agents"
+for file in $files; do install -m 600 "$file" "$dest/$file"; done
 for name in $names; do
     if [ ! -e "$bin/pi-$name" ]; then
         (set -C; launcher "$name" > "$bin/pi-$name")
@@ -71,4 +83,4 @@ if not guide.is_symlink() and guide.is_file() and hashlib.sha256(guide.read_byte
 PY
 fi
 echo "Installed pi-task, pi-evidence and pi-usage in $bin. Ensure it is on PATH."
-echo "Instructions available at $dest/delegation.md. Active AGENTS.md unchanged."
+echo "Global AGENTS.md unchanged. See $dest/README.md to enable explicit Codex delegation."

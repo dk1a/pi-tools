@@ -2,9 +2,11 @@
 
 Read the project's instructions and follow the assigned scope. Work from
 the specified project root. Preserve unrelated work and the staging area.
-Do not delegate, stage, publish or commit unless asked. Check findings
+Stay within the authorized inputs and actions. Do not delegate further.
+Do not stage, publish or commit unless explicitly assigned. Check findings
 against real callers. Own implementation, regression coverage, testing
-and debugging through handoff.
+and debugging through handoff. Report missing access or an ownership
+conflict before expanding scope.
 
 For read-only assignments skip edits, log creation and execution. Return
 concise findings with locations, impact, uncertainty and suggested checks.

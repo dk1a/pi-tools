@@ -32,11 +32,16 @@ class Installation(unittest.TestCase):
 
     def test_upgrade(self):
         self.cli("sh", INSTALL, expected=1)
+        # Earlier versions shipped neither the skill nor the Godot example.
+        (self.share / "skills").rename(self.root / "unused-skills")
+        (self.share / "godot-project.md").unlink()
         (self.bin / "pi-task").unlink()
         (self.share / "pi_task.py").unlink()
         (self.share / "README.md").write_text("custom")
         (self.share / "AGENTS.md").write_text("local instructions")
         self.cli("sh", INSTALL, "--upgrade")
+        self.assertTrue((self.share / "skills/pi-delegation/agents/openai.yaml").is_file())
+        self.assertTrue((self.share / "godot-project.md").is_file())
         self.assertEqual((self.share / "AGENTS.md").read_text(), "local instructions")
         self.assertEqual(next(self.share.glob("backup.*/README.md")).read_text(), "custom")
         for name in ("task", "usage", "evidence"):
@@ -45,6 +50,41 @@ class Installation(unittest.TestCase):
         (self.bin / "pi-task").write_text("unrelated")
         self.cli("sh", INSTALL, "--upgrade", expected=1)
         self.assertEqual((self.bin / "pi-task").read_text(), "unrelated")
+
+    def test_skill_is_opt_in_and_upgrades_through_user_link(self):
+        user_skills = self.root / ".agents/skills"
+        policy = self.root / ".codex/AGENTS.md"
+        self.assertFalse(user_skills.exists())
+        self.assertFalse(policy.exists())
+        policy.parent.mkdir()
+        policy.write_text("Personal instructions")
+        user_skills.mkdir(parents=True)
+        skill = self.share / "skills/pi-delegation"
+        link = user_skills / skill.name
+        link.symlink_to(skill, target_is_directory=True)
+        files = ("SKILL.md", "agents/openai.yaml")
+        for name in files:
+            self.assertEqual((link / name).read_bytes(),
+                             (INSTALL.parent / "skills/pi-delegation" / name).read_bytes())
+            (link / name).write_text("previous version")
+        self.cli("sh", INSTALL, "--upgrade")
+        self.assertEqual(policy.read_text(), "Personal instructions")
+        self.assertTrue(link.is_symlink())
+        backup = next(self.share.glob("backup.*"))
+        for name in files:
+            rel = Path("skills/pi-delegation") / name
+            self.assertEqual((backup / rel).read_text(), "previous version")
+            self.assertEqual((link / name).read_bytes(), (INSTALL.parent / rel).read_bytes())
+            self.assertEqual((link / name).stat().st_mode & 0o777, 0o600)
+        for name in ("delegation.md", "godot-project.md", "worker.md"):
+            self.assertEqual((self.share / name).read_bytes(), (INSTALL.parent / name).read_bytes())
+
+    def test_upgrade_rejects_redirected_skill_directory(self):
+        agents = self.share / "skills/pi-delegation/agents"
+        agents.rename(self.root / "saved")
+        agents.symlink_to(self.root, target_is_directory=True)
+        self.cli("sh", INSTALL, "--upgrade", expected=1)
+        self.assertFalse((self.root / "openai.yaml").exists())
 
     def test_task_accounting(self):
         fake = self.bin / "pi"

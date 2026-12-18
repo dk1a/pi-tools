@@ -30,10 +30,9 @@ moves the original bundled AGENTS.md into the backup when its exact
 contents match the old release. Locally edited copies remain in place.
 It places owner-only shell launchers (0700) in ~/.local/bin
 and scripts and documentation (0600) in ~/.local/share/pi-tools (0700).
-It leaves active instructions untouched. Review the optional
-`delegation.md` and merge the relevant guidance into
-~/.codex/AGENTS.md. Preserve any unrelated global instructions. Keep
-project rules in each project's AGENTS.md.
+The installer leaves global and project instructions alone. It stages the
+Codex skill alongside the tools. If you link it as described below, upgrades
+also update the linked skill.
 
 Give workers read access to the guide and tools and execute access to
 the launchers. The evidence runner needs write access to tmp/pi/ in the
@@ -46,9 +45,50 @@ logs out of version control, for example by adding /tmp/pi/ to a project's
 local Git exclude file where appropriate. Do not pass secrets in command
 arguments or logs.
 
-To uninstall, remove only the three installed launchers and the
-~/.local/share/pi-tools directory you installed. Remove any references
-from your global instructions. Saved evidence remains in each project.
+To uninstall, remove the skill link if you created it, the three installed
+launchers and the ~/.local/share/pi-tools directory you installed. Remove
+the delegation section from your global instructions. Saved evidence
+remains in each project.
+
+## Enable explicit Codex delegation
+
+Run the install or upgrade above first. Use a single copy of the skill.
+The following one-time setup links the installed version into your
+[Codex user skills](https://learn.chatgpt.com/docs/build-skills) across projects.
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+ln -s "$HOME/.local/share/pi-tools/skills/pi-delegation" "$HOME/.agents/skills/"
+```
+
+If the link already exists, check its target. A link to this installation
+needs no further action. Keep the entire skill directory together.
+`agents/openai.yaml` disables implicit invocation.
+
+| Installed file under `~/.local/share/pi-tools/` | Placement |
+| --- | --- |
+| [delegation.md](delegation.md) | Replace the old delegation section of `~/.codex/AGENTS.md` with this policy. Preserve unrelated instructions. |
+| [skills/pi-delegation/](skills/pi-delegation/SKILL.md) | Use the link above, including `agents/openai.yaml`. |
+| [worker.md](worker.md) | Leave in place. The launcher points writers here. |
+| [godot-project.md](godot-project.md) | Optional example. Adapt the commands, limits and suites in each Godot project's own `AGENTS.md`. |
+
+Remove any conflicting automatic delegation instructions, including in
+project overrides. Keep project verification requirements independent of
+the execution mode. Start a fresh Codex thread. Restart Codex if the skill
+does not appear in the picker.
+
+Codex works directly by default. To delegate, type `$`, select
+`pi-delegation` and add the task in the same prompt.
+
+```text
+$pi-delegation Review src/parser.py read-only for missing error handling.
+$pi-delegation Fix the parser bug in src/ and run the tests in tests/.
+```
+
+Select the skill again for each new request, including a later resume.
+Mentioning Pi in prose or asking about the skill does not enable delegation.
+Invoking it can send authorized context to the configured DeepSeek provider.
+Specify any limits on files and actions. Normal approvals still apply.
 
 ## Dispatch a single worker
 
