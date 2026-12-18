@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse, json, math, os, re, sys
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -61,18 +63,6 @@ def _parse_codex(path: str, start: datetime, end: datetime) -> dict[str, object]
     result = dict(zip(names, totals))
     result["first_in_window_delta"] = dict(zip(names, first))
     return result
-
-
-def _parse_pi(path: str, start: datetime, end: datetime) -> list[int]:
-    totals = [0, 0, 0, 0]
-    in_window = False
-    for timestamp, values in _parse_pi_entries(Path(path)):
-        if start <= timestamp < end:
-            totals = [total + value for total, value in zip(totals, values)]
-            in_window = True
-    if not in_window:
-        raise UsageError("empty Pi session in window")
-    return totals
 
 
 PHASES = ("dispatch", "supervision", "acceptance", "integration", "takeover")
@@ -343,34 +333,145 @@ def _scan_codex(path: str | Path, start: datetime, end: datetime) -> tuple[list[
     return events, baseline_seen, missing_baseline
 
 
-def _parse_pi_entries(path: Path) -> list[tuple[datetime, tuple[int, int, int, int]]]:
-    entries: list[tuple[datetime, tuple[int, int, int, int]]] = []
-    for record, timestamp, where in _iter_jsonl(str(path), "Pi session"):
-        if record.get("type") != "message":
-            continue
-        message = _obj(record.get("message"), where, "message")
-        role = message.get("role")
-        if not isinstance(role, str):
+PI_FIELDS = dict(zip(("input", "cacheRead", "cacheWrite", "output"), TOKEN_NAMES))
+OTHER_FIELDS = {**PI_FIELDS, "totalTokens": "total_tokens", "reasoning": "reasoning_tokens"}
+
+
+@dataclass(frozen=True)
+class _Origin:
+    source: str
+    kind: str | None
+    provider: str | None
+    model: str | None
+    cost_source: str
+
+
+@dataclass
+class _PiEntry:
+    timestamp: datetime
+    origin: _Origin
+    tokens: dict[str, int]
+    cost: Decimal | None
+    tool_call: str | None
+    duplicates: int = 0
+
+
+def _identifier(value: object) -> str | None:
+    # Only emit short identifiers, never arbitrary message text or tool details.
+    if isinstance(value, str) and re.fullmatch(r"[\w][\w./:@+-]{0,127}", value):
+        return value
+    return None
+
+
+def _pi_entry(record: dict, timestamp: datetime, where: str) -> _PiEntry | None:
+    source = record.get("type")
+    payload = record
+    if source == "message":
+        payload = _obj(record.get("message"), where, "message")
+        source = payload.get("role")
+        if not isinstance(source, str):
             raise UsageError(f"invalid message role in {where}")
-        if role != "assistant":
+        if source not in ("assistant", "toolResult"):
+            return None
+    elif source not in ("usage", "compaction", "branch_summary"):
+        return None
+    if source not in ("assistant", "usage") and "usage" not in payload:
+        return None
+
+    usage = _obj(payload.get("usage"), where, "usage")
+    # Assistant counters are required. Other producers may only supply totalTokens.
+    fields = PI_FIELDS if source == "assistant" else OTHER_FIELDS
+    tokens = {
+        name: _count(usage.get(field), where, field)
+        for field, name in fields.items()
+        if source == "assistant" or field in usage
+    }
+    if not tokens:
+        raise UsageError(f"missing token counters in {where}")
+    cost = None
+    cost_source = "unknown"
+    if source != "assistant" and usage.get("cost") is not None:
+        block = _obj(usage["cost"], where, "cost")
+        amount = _validate_rate(block.get("total"), where)
+        if amount is not None:
+            cost = Decimal(str(amount))
+            if block.get("totalFromProvider") is True:
+                cost_source = "provider"
+            elif block.get("totalFromProvider") is False:
+                cost_source = "catalog_estimate"
+    origin = _Origin(source, _identifier(payload.get("kind")), _identifier(payload.get("provider")),
+                     _identifier(payload.get("model")), cost_source)
+    call = payload.get("toolCallId") if source == "toolResult" else None
+    return _PiEntry(timestamp.astimezone(timezone.utc), origin, tokens, cost,
+                    call if isinstance(call, str) and call else None)
+
+
+def _parse_pi_entries(path: Path) -> list[_PiEntry]:
+    entries = []
+    ids: dict[str, _PiEntry] = {}
+    calls: dict[str, _PiEntry] = {}
+    for record, timestamp, where in _iter_jsonl(str(path), "Pi session"):
+        entry = _pi_entry(record, timestamp, where)
+        if entry is None:
             continue
-        usage = _obj(message.get("usage"), where, "message usage")
-        values = (
-            _count(usage.get("input"), where, "input"),
-            _count(usage.get("cacheRead"), where, "cacheRead"),
-            _count(usage.get("cacheWrite"), where, "cacheWrite"),
-            _count(usage.get("output"), where, "output"),
-        )
-        entries.append((timestamp.astimezone(timezone.utc), values))
+        # Stable IDs are local to this file. Equal token counts alone prove nothing.
+        key = record.get("id")
+        if isinstance(key, str) and key:
+            previous = ids.setdefault(key, entry)
+            if previous.timestamp != entry.timestamp or previous.tool_call != entry.tool_call:
+                raise UsageError(f"conflicting usage ID in {where}")
+        else:
+            previous = entry
+        if entry.tool_call:
+            previous = calls.setdefault(entry.tool_call, entry)
+        if previous is not entry:
+            if (previous.origin, previous.tokens, previous.cost) != (entry.origin, entry.tokens, entry.cost):
+                raise UsageError(f"conflicting usage in {where}")
+            previous.duplicates += 1
+            continue
+        entries.append(entry)
     return entries
+
+
+def _pi_stats(entries: Iterable[_PiEntry]) -> dict:
+    """Keep assistant totals comparable. Other records may overlap with each other or a child session."""
+    totals = dict.fromkeys(TOKEN_NAMES, 0)
+    messages = duplicates = 0
+    groups: dict[_Origin, list[_PiEntry]] = {}
+    for entry in entries:
+        duplicates += entry.duplicates
+        if entry.origin.source == "assistant":
+            messages += 1
+            for name in TOKEN_NAMES:
+                totals[name] += entry.tokens[name]
+        else:
+            groups.setdefault(entry.origin, []).append(entry)
+
+    result: dict = {"messages": messages, "totals": totals}
+    if duplicates:
+        result["duplicates_ignored"] = duplicates
+    if groups:
+        result["other_usage"] = []
+        for origin, rows in groups.items():
+            # A missing counter or cost in any row makes that group total unknown.
+            amounts = [row.cost for row in rows if row.cost is not None]
+            reported = float(sum(amounts)) if len(amounts) == len(rows) else None
+            if reported is not None and not math.isfinite(reported):
+                raise UsageError("Pi reported cost overflow")
+            result["other_usage"].append({
+                **vars(origin),
+                "records": len(rows),
+                "totals": {
+                    name: sum(row.tokens[name] for row in rows) if all(name in row.tokens for row in rows) else None
+                    for name in OTHER_FIELDS.values()
+                },
+                "reported_cost": reported,
+            })
+    return result
 
 
 def _codex_delta_dict(values: tuple[int, int, int] | list[int]) -> dict[str, int]:
     return dict(zip(CODEX_NAMES, values))
-
-
-def _pi_totals_dict(values: tuple[int, int, int, int] | list[int]) -> dict[str, int]:
-    return dict(zip(TOKEN_NAMES, values))
 
 
 def _codex_stats_from_selected(selected: list[tuple[datetime, tuple[int, int, int]]]) -> dict[str, object]:
@@ -403,7 +504,8 @@ def _codex_stats(events: list[tuple[datetime, tuple[int, int, int]]], start: dat
 def _validate_rate(value: object, where: str) -> int | float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 <= value <= sys.float_info.max):
         raise UsageError(f"invalid price in {where}")
     return value
 
@@ -507,11 +609,6 @@ def _provider_costs(
     return lines
 
 
-def _add_four(acc: list[int], values: tuple[int, int, int, int] | list[int]) -> None:
-    for index, value in enumerate(values):
-        acc[index] += value
-
-
 def _attempt_record(index: int, attempt: dict) -> dict[str, object]:
     return {
         "index": index,
@@ -553,14 +650,12 @@ def _unavailable_worker_section(
 def _assign_attempt_usage(
     worker_name: str,
     attempt_defs: list[dict],
-    in_window: list[tuple[datetime, tuple[int, int, int, int]]],
+    in_window: list[_PiEntry],
     start: datetime,
     effective_end: datetime,
     diags: list[dict[str, str]],
-) -> tuple[list[str], list[dict[str, object]], int, list[int]]:
-    attempt_data: list[dict[str, object]] = [
-        {"tokens": [0, 0, 0, 0], "messages": 0} for _ in attempt_defs
-    ]
+) -> tuple[list[str], list[list[_PiEntry]], list[_PiEntry]]:
+    attempt_data: list[list[_PiEntry]] = [[] for _ in attempt_defs]
     attempt_statuses: list[str] = []
     intervals: list[tuple[datetime, datetime, int]] = []
     for index, attempt in enumerate(attempt_defs):
@@ -587,24 +682,18 @@ def _assign_attempt_usage(
                     diags,
                     "warning",
                     "attempt_overlap",
-                    f"attempts {idx1} and {idx2} for worker {worker_name!r} overlap; each message is counted once",
+                    f"attempts {idx1} and {idx2} for worker {worker_name!r} overlap; each usage record is counted once",
                 )
     ordered_intervals = sorted(intervals, key=lambda item: (item[0], item[2]))
-    outside_tokens = [0, 0, 0, 0]
-    outside_messages = 0
-    for ts, tokens in in_window:
-        chosen = None
+    outside = []
+    for entry in in_window:
         for lo, hi, index in ordered_intervals:
-            if lo <= ts < hi:
-                chosen = index
+            if lo <= entry.timestamp < hi:
+                attempt_data[index].append(entry)
                 break
-        if chosen is None:
-            outside_messages += 1
-            _add_four(outside_tokens, tokens)
         else:
-            attempt_data[chosen]["messages"] += 1
-            _add_four(attempt_data[chosen]["tokens"], tokens)
-    return attempt_statuses, attempt_data, outside_messages, outside_tokens
+            outside.append(entry)
+    return attempt_statuses, attempt_data, outside
 
 
 def _build_worker_section(
@@ -614,7 +703,7 @@ def _build_worker_section(
     effective_end: datetime,
     source_owners: dict[Path, str],
     diags: list[dict[str, str]],
-) -> tuple[dict[str, object], list[tuple[datetime, tuple[int, int, int, int]]], int]:
+) -> tuple[dict[str, object], list[_PiEntry], int]:
     worker_name = worker["name"]
     session_id = worker["session_id"]
     attempt_defs = worker["attempts"]
@@ -647,46 +736,35 @@ def _build_worker_section(
 
     assert resolved_path is not None
     entries = _parse_pi_entries(resolved_path)
-    in_window = [(ts, tokens) for ts, tokens in entries if start <= ts < effective_end]
-    ignored = len(entries) - len(in_window)
-    worker_totals = [0, 0, 0, 0]
-    for _, tokens in in_window:
-        _add_four(worker_totals, tokens)
-
-    attempt_statuses, attempt_data, outside_messages, outside_tokens = _assign_attempt_usage(
+    in_window = [entry for entry in entries if start <= entry.timestamp < effective_end]
+    ignored = sum(entry.origin.source == "assistant" for entry in entries
+                  if not start <= entry.timestamp < effective_end)
+    attempt_statuses, attempt_data, outside = _assign_attempt_usage(
         worker_name, attempt_defs, in_window, start, effective_end, diags
     )
     if not in_window:
-        _diag(diags, "warning", "pi_worker_empty", f"worker {worker_name!r} has no assistant usage in the task window")
+        _diag(diags, "warning", "pi_worker_empty", f"worker {worker_name!r} has no Pi usage in the task window")
     if len(attempt_defs) == 0:
         _diag(diags, "warning", "worker_no_attempts", f"worker {worker_name!r} has no recorded attempts")
-    if outside_messages:
-        _diag(diags, "warning", "pi_usage_outside_attempts", f"worker {worker_name!r} has {outside_messages} assistant message(s) outside recorded attempts")
+    if outside:
+        _diag(diags, "warning", "pi_usage_outside_attempts", f"worker {worker_name!r} has {len(outside)} usage record(s) outside recorded attempts")
 
     attempts_out = []
     for index, attempt in enumerate(attempt_defs):
         record = _attempt_record(index, attempt)
         status = attempt_statuses[index]
-        if status == "ok" and len(in_window) == 0:
+        if status == "ok" and not attempt_data[index]:
             status = "empty"
-        record.update({
-            "status": status,
-            "messages": attempt_data[index]["messages"],
-            "totals": _pi_totals_dict(attempt_data[index]["tokens"]),
-        })
+        record.update({"status": status, **_pi_stats(attempt_data[index])})
         attempts_out.append(record)
     worker_section: dict[str, object] = {
         "session_id": session_id,
         "path": str(resolved_path),
         "status": "ok" if in_window else "empty",
-        "messages": len(in_window),
         "ignored_messages_outside_task": ignored,
-        "totals": _pi_totals_dict(worker_totals),
+        **_pi_stats(in_window),
         "attempts": attempts_out,
-        "outside_attempts": {
-            "messages": outside_messages,
-            "totals": _pi_totals_dict(outside_tokens),
-        },
+        "outside_attempts": _pi_stats(outside),
     }
     return worker_section, in_window, 1
 
@@ -698,25 +776,18 @@ def _build_pi_section(
     effective_end: datetime,
     source_owners: dict[Path, str],
     diags: list[dict[str, str]],
-) -> tuple[dict[str, object], list[tuple[str, datetime, tuple[int, int, int, int]]]]:
+) -> tuple[dict[str, object], list[tuple[str, _PiEntry]]]:
     by_worker: dict[str, dict[str, object]] = {}
-    pi_entries_in_task: list[tuple[str, datetime, tuple[int, int, int, int]]] = []
+    pi_entries_in_task: list[tuple[str, _PiEntry]] = []
     sessions_found = 0
     for worker in workers:
         worker_name = worker["name"]
         section, entries, found = _build_worker_section(worker, home, start, effective_end, source_owners, diags)
         by_worker[worker_name] = section
         sessions_found += found
-        for ts, tokens in entries:
-            pi_entries_in_task.append((worker_name, ts, tokens))
+        pi_entries_in_task.extend((worker_name, entry) for entry in entries)
 
-    pi_totals = [0, 0, 0, 0]
-    worker_statuses = []
-    for section in by_worker.values():
-        worker_statuses.append(section["status"])
-        totals = section["totals"]
-        if isinstance(totals, dict):
-            _add_four(pi_totals, [totals[name] for name in TOKEN_NAMES])
+    worker_statuses = [section["status"] for section in by_worker.values()]
     expected_sessions = len(workers)
     if expected_sessions == 0:
         pi_status = "ok"
@@ -730,7 +801,8 @@ def _build_pi_section(
         "status": pi_status,
         "sessions": sessions_found,
         "sessions_expected": expected_sessions,
-        "totals": _pi_totals_dict(pi_totals),
+        "totals_basis": "assistant",
+        **_pi_stats(entry for _, entry in pi_entries_in_task),
         "by_worker": by_worker,
     }
     return pi_section, pi_entries_in_task
@@ -828,21 +900,18 @@ def _build_codex_section(
 
 
 def _phase_pi_stats(
-    entries: list[tuple[str, datetime, tuple[int, int, int, int]]],
+    entries: list[tuple[str, _PiEntry]],
     phase_start: datetime,
     phase_end: datetime,
-) -> tuple[int, list[int], dict[str, dict[str, object]]]:
-    totals = [0, 0, 0, 0]
-    messages = 0
-    by_worker: dict[str, dict[str, object]] = {}
-    for worker_name, ts, tokens in entries:
-        if phase_start <= ts < phase_end:
-            messages += 1
-            _add_four(totals, tokens)
-            bucket = by_worker.setdefault(worker_name, {"messages": 0, "tokens": [0, 0, 0, 0]})
-            bucket["messages"] += 1
-            _add_four(bucket["tokens"], tokens)
-    return messages, totals, by_worker
+) -> dict:
+    by_worker: dict[str, list[_PiEntry]] = {}
+    for worker_name, entry in entries:
+        if phase_start <= entry.timestamp < phase_end:
+            by_worker.setdefault(worker_name, []).append(entry)
+    return {
+        **_pi_stats(entry for rows in by_worker.values() for entry in rows),
+        "by_worker": {name: _pi_stats(rows) for name, rows in sorted(by_worker.items())},
+    }
 
 
 def _build_phase_sections(
@@ -852,7 +921,7 @@ def _build_phase_sections(
     codex_events: list[tuple[datetime, tuple[int, int, int]]],
     codex_available: bool,
     pi_section: dict[str, object],
-    pi_entries_in_task: list[tuple[str, datetime, tuple[int, int, int, int]]],
+    pi_entries_in_task: list[tuple[str, _PiEntry]],
     diags: list[dict[str, str]],
 ) -> list[dict[str, object]]:
     phase_sections: list[dict[str, object]] = []
@@ -876,20 +945,9 @@ def _build_phase_sections(
                 "first_delta": None,
                 "subsequent_delta": None,
             }
-        phase_messages, phase_pi_totals, phase_workers = _phase_pi_stats(
-            pi_entries_in_task, phase_start, phase_end
-        )
         phase_pi = {
             "status": pi_section["status"],
-            "messages": phase_messages,
-            "totals": _pi_totals_dict(phase_pi_totals),
-            "by_worker": {
-                name: {
-                    "messages": bucket["messages"],
-                    "totals": _pi_totals_dict(bucket["tokens"]),
-                }
-                for name, bucket in sorted(phase_workers.items())
-            },
+            **_phase_pi_stats(pi_entries_in_task, phase_start, phase_end),
         }
         phase_sections.append({
             "name": phase_name,
@@ -915,30 +973,28 @@ def _build_phase_sections(
         if unphased_events:
             codex["unphased"] = _codex_stats_from_selected(unphased_events)
             _diag(diags, "warning", "codex_usage_outside_phases", f"{len(unphased_events)} Codex token event(s) fall outside manifest phases")
-    unphased_pi = [0, 0, 0, 0]
-    unphased_messages = 0
-    for _, ts, tokens in pi_entries_in_task:
-        if not any(lo <= ts < hi for lo, hi in phase_intervals):
-            unphased_messages += 1
-            _add_four(unphased_pi, tokens)
-    if unphased_messages:
-        pi_section["unphased"] = {
-            "messages": unphased_messages,
-            "totals": _pi_totals_dict(unphased_pi),
-        }
-        _diag(diags, "warning", "pi_usage_outside_phases", f"{unphased_messages} Pi assistant message(s) fall outside manifest phases")
+    unphased_pi = [
+        entry for _, entry in pi_entries_in_task
+        if not any(lo <= entry.timestamp < hi for lo, hi in phase_intervals)
+    ]
+    if unphased_pi:
+        pi_section["unphased"] = _pi_stats(unphased_pi)
+        _diag(diags, "warning", "pi_usage_outside_phases", f"{len(unphased_pi)} Pi usage record(s) fall outside manifest phases")
     return phase_sections
 
 
-def _combined_cost(codex_costs: dict[str, float | None] | None, pi_costs: dict[str, float | None] | None) -> float | None:
-    if (
-        codex_costs is not None
-        and pi_costs is not None
-        and codex_costs["total"] is not None
-        and pi_costs["total"] is not None
-    ):
-        return codex_costs["total"] + pi_costs["total"]
-    return None
+def _usage_costs(codex: dict, pi: dict, rates: dict, diags: list[dict[str, str]] | None) -> dict:
+    codex_costs = _provider_costs(codex["totals"], "codex", rates, diags)
+    pi_totals = pi["totals"] if pi["status"] == "ok" else None
+    pi_costs = _provider_costs(pi_totals, "pi", rates, diags)
+    total = None
+    if pi.get("other_usage"):
+        if diags is not None:
+            _diag(diags, "warning", "pi_other_usage_unpriced",
+                  "Pi rates cover assistant messages only. Other usage may overlap and is excluded from pricing.")
+    elif (codex_costs and pi_costs and codex_costs["total"] is not None and pi_costs["total"] is not None):
+        total = codex_costs["total"] + pi_costs["total"]
+    return {"codex": codex_costs, "pi": pi_costs, "total": total}
 
 
 def _apply_pricing(
@@ -950,29 +1006,12 @@ def _apply_pricing(
     diags: list[dict[str, str]],
     by_phase: bool,
 ) -> None:
-    codex_totals = codex.get("totals") if isinstance(codex.get("totals"), dict) else None
-    pi_totals = pi_section.get("totals") if isinstance(pi_section.get("totals"), dict) else None
-    codex_costs = _provider_costs(codex_totals, "codex", prices_rates, diags)
-    pi_costs = _provider_costs(pi_totals, "pi", prices_rates, diags)
-    overall_cost = _combined_cost(codex_costs, pi_costs)
-    pricing["costs"] = {
-        "codex": codex_costs,
-        "pi": pi_costs,
-        "total": overall_cost,
-    }
-    pricing_ok = overall_cost is not None
+    pricing["costs"] = _usage_costs(codex, pi_section, prices_rates, diags)
+    pricing_ok = pricing["costs"]["total"] is not None
     if by_phase:
-        for phase_section in output.get("phases", []):
-            assert isinstance(phase_section, dict)
-            phase_codex = phase_section.get("codex")
-            phase_pi = phase_section.get("pi")
-            phase_codex_totals = phase_codex.get("totals") if isinstance(phase_codex, dict) else None
-            phase_pi_totals = phase_pi.get("totals") if isinstance(phase_pi, dict) else None
-            c_cost = _provider_costs(phase_codex_totals if isinstance(phase_codex_totals, dict) else None, "codex", prices_rates, None)
-            p_cost = _provider_costs(phase_pi_totals if isinstance(phase_pi_totals, dict) else None, "pi", prices_rates, None)
-            t_cost = _combined_cost(c_cost, p_cost)
-            phase_section["costs"] = {"codex": c_cost, "pi": p_cost, "total": t_cost}
-            if t_cost is None:
+        for phase in output["phases"]:
+            phase["costs"] = _usage_costs(phase["codex"], phase["pi"], prices_rates, None)
+            if phase["costs"]["total"] is None:
                 pricing_ok = False
     pricing["status"] = "ok" if pricing_ok else "partial"
     output["pricing"] = pricing
@@ -1078,13 +1117,17 @@ def main(argv: list[str] | None = None) -> int:
             if start >= end:
                 raise UsageError("--start must be before --end")
             codex = _parse_codex(args.codex[0], start, end)
-            pi_totals = [0, 0, 0, 0]
+            entries = []
             for path in args.pi:
-                pi_totals = [a + b for a, b in zip(pi_totals, _parse_pi(path, start, end))]
+                selected = [e for e in _parse_pi_entries(Path(path)) if start <= e.timestamp < end]
+                if not selected:
+                    raise UsageError("empty Pi session in window")
+                entries.extend(selected)
+            stats = _pi_stats(entries)
+            totals = stats.pop("totals")
+            stats.pop("messages")
             output = {"codex": codex, "pi": {
-                "sessions": len(args.pi), "input_tokens": pi_totals[0],
-                "cache_read_tokens": pi_totals[1], "cache_write_tokens": pi_totals[2],
-                "output_tokens": pi_totals[3],
+                "totals_basis": "assistant", "sessions": len(args.pi), **totals, **stats,
             }}
     except UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)

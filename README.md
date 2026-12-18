@@ -438,11 +438,35 @@ exclusive. Select a window containing only the intended work. The tool
 uses Codex cumulative token_count events and requires a preceding
 counter in the same file. It refuses missing baselines and decreasing
 counters. The first delta is included in the totals and shown separately
-to make potential context reloads visible. Pi assistant usage is summed
-per message. Counts are provider-reported and may use different token
+to make potential context reloads visible. Counts may use different token
 definitions. Compare similar workloads with and without delegation,
 including corrections and review. These counts cannot establish money
 or tokens saved without a baseline.
+
+### Reading Pi usage
+
+`pi.totals_basis` is `assistant`. The four token counters and any
+`messages` counts cover assistant messages. When present, `other_usage`
+lists standalone `usage` entries, tool results with `message.usage`,
+compactions and branch summaries with `usage`. For example, 7 assistant
+input tokens and 10 standalone input tokens appear as 7 in the main
+counter and 10 in a separate group. A standalone-only session is valid.
+Groups can overlap with a child session or another source. Avoid adding
+them together without checking what the producer counted.
+
+Each group shows its source, kind, provider, model, record count, token
+totals and reported cost. Only short identifiers are shown. Missing
+counters or costs make the corresponding group sum `null`. The
+`total_tokens` field uses the recorded `totalTokens` directly.
+`reported_cost` comes from `usage.cost.total` in the producer's units.
+`cost_source` is `provider` or `catalog_estimate` for an explicit
+`totalFromProvider` flag and `unknown` otherwise.
+
+Within each file, repeated usage with the same entry ID counts once.
+For tool results, the first usage-bearing result for a tool call owns
+the usage. Repeats appear in `duplicates_ignored` on the original record's
+interval. Conflicting counters for the same ID cause an error. Without
+either ID, equal records count independently.
 
 ## Task usage and prices
 
@@ -464,7 +488,9 @@ as they happen, repeating phases as needed. Usage is attributed by event
 timestamp in half-open intervals. A delta spanning a boundary belongs
 to the later event's phase. The first Codex delta estimates initial
 context cost and may include other input. Pi usage is broken down by
-worker and attempt, including retries and follow-ups.
+worker and attempt, including retries and follow-ups. The same
+`other_usage` groups appear in each applicable breakdown, including
+usage outside attempts and phases.
 
 JSON output includes elapsed seconds, totals, first and subsequent
 deltas, per-worker attempts, optional phase breakdowns and diagnostics.
@@ -473,7 +499,11 @@ missing data may yield a partial report. Invalid input exits 2.
 
 Optional example `prices.json` with illustrative rates per million tokens
 in one currency follows. Supply your own rates. No defaults are assumed.
-Missing rates for positive usage leave costs incomplete.
+Missing rates for positive usage leave costs incomplete. Pi rates
+estimate assistant usage only. With `--prices`, additional usage leaves
+the combined cost `null` for the task and affected phases, marks pricing
+partial and adds a diagnostic. Missing Pi sessions leave the Pi cost
+`null` as well.
 
 ```json
 {

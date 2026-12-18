@@ -52,6 +52,11 @@ def pi_msg(ts: str, usage: dict | None = None, role: str = "assistant", content:
     return {"timestamp": ts, "type": "message", "message": message}
 
 
+def standalone(ts: str, usage: dict) -> dict:
+    return {"type": "usage", "timestamp": ts, "kind": "summary",
+            "provider": "example", "model": "demo/v1", "usage": usage}
+
+
 class PiUsageCliTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -148,6 +153,7 @@ class PiUsageCliTest(unittest.TestCase):
                     },
                 },
                 "pi": {
+                    "totals_basis": "assistant",
                     "sessions": 2,
                     "input_tokens": 12,
                     "cache_read_tokens": 10,
@@ -180,6 +186,7 @@ class PiUsageCliTest(unittest.TestCase):
                     },
                 },
                 "pi": {
+                    "totals_basis": "assistant",
                     "sessions": 0,
                     "input_tokens": 0,
                     "cache_read_tokens": 0,
@@ -188,6 +195,75 @@ class PiUsageCliTest(unittest.TestCase):
                 },
             },
         )
+
+    def usage_args(self, *sessions: list[dict]) -> list[str]:
+        codex = self.write_rows("codex.jsonl", [
+            codex_row("2026-12-17T08:00:00Z", 0, 0, 0), codex_row(START, 1, 0, 1),
+        ])
+        args = ["--codex", codex, "--start", START, "--end", END]
+        for index, rows in enumerate(sessions):
+            args.extend(["--pi", self.write_rows(f"pi-{index}.jsonl", rows)])
+        return args
+
+    def test_standalone_only_and_unknown_fields(self) -> None:
+        row = standalone(START, {"totalTokens": 10})
+        pi = self.ok(self.usage_args([row, standalone(END, {"totalTokens": 99})]))["pi"]
+        self.assertEqual(pi["input_tokens"], 0)
+        self.assertEqual(pi["totals_basis"], "assistant")
+        group, = pi["other_usage"]
+        self.assertEqual(group["source"], "usage")
+        self.assertEqual(group["kind"], "summary")
+        self.assertEqual(group["provider"], "example")
+        self.assertEqual(group["model"], "demo/v1")
+        self.assertEqual(group["records"], 1)
+        self.assertEqual(group["totals"]["total_tokens"], 10)
+        self.assertIsNone(group["totals"]["input_tokens"])
+        self.assertIsNone(group["reported_cost"])
+
+    def test_mixed_usage_separates_sources_and_cost_provenance(self) -> None:
+        usage = pi_usage(10, 2, 3, 1)
+        tool = pi_msg(START, usage, "toolResult", "SECRET")
+        tool["message"]["toolCallId"] = "SECRET"
+        before = pi_msg(START, role="toolResult")
+        before["message"]["toolCallId"] = "SECRET"
+        rows = [
+            pi_msg(START, pi_usage(7, 0, 0, 0)), before, tool, dict(tool, id="next"),
+            standalone(START, usage), standalone(START, usage),
+            standalone(START, dict(usage, cost={"total": 0, "totalFromProvider": True})),
+            standalone(START, dict(usage, cost={"total": 0.05, "totalFromProvider": False})),
+            {"type": "compaction", "timestamp": START, "usage": usage, "summary": "SECRET"},
+            {"type": "branch_summary", "timestamp": START, "usage": usage},
+            {"type": "custom", "timestamp": START, "details": {"usage": usage}},
+            pi_msg(START, usage, "user"),
+        ]
+        pi = self.ok(self.usage_args(rows))["pi"]
+        self.assertNotIn("SECRET", json.dumps(pi))
+        self.assertEqual(pi["input_tokens"], 7)
+        self.assertEqual(pi["duplicates_ignored"], 1)
+        groups = {(g["source"], g["cost_source"]): g for g in pi["other_usage"]}
+        self.assertEqual(len(groups), 6)
+        for source in ("compaction", "branch_summary", "toolResult"):
+            self.assertEqual(groups[source, "unknown"]["records"], 1)
+        self.assertEqual(groups["usage", "unknown"]["totals"]["input_tokens"], 20)
+        self.assertEqual(groups["usage", "provider"]["reported_cost"], 0)
+        self.assertEqual(groups["usage", "catalog_estimate"]["reported_cost"], 0.05)
+
+    def test_duplicates_are_session_local_and_conflicts_fail_privately(self) -> None:
+        entry = dict(standalone(START, pi_usage(10, 0, 0, 0)), id="SECRET")
+        assistant = dict(pi_msg(START, pi_usage(7, 0, 0, 0)), id="a")
+        pi = self.ok(self.usage_args([entry, entry, assistant, assistant], [entry]))["pi"]
+        self.assertEqual(pi["input_tokens"], 7)
+        self.assertEqual(pi["duplicates_ignored"], 2)
+        self.assertEqual(pi["other_usage"][0]["records"], 2)
+        for change in ({"usage": {"input": 11}}, {"timestamp": END}, {"model": "other"}):
+            error = self.assert_cli_error(self.usage_args([entry, {**entry, **change}]), "SECRET")
+            self.assertIn("conflicting", error)
+
+    def test_bad_other_usage_fails_privately(self) -> None:
+        for usage in ({}, {"input": -1}, {"totalTokens": True}, {"input": "SECRET"},
+                      {"input": 1, "cost": {"total": -1}}):
+            row = dict(standalone(START, usage), details="SECRET")
+            self.assert_cli_error(self.usage_args([pi_msg(START, pi_usage(1, 0, 0, 0)), row]), "SECRET")
 
     def test_duplicate_input_paths_rejected(self) -> None:
         codex = self.write_rows(
@@ -689,6 +765,81 @@ class TaskUsageCliTest(unittest.TestCase):
             "output_tokens": 15,
         })
 
+    def test_other_usage_at_retry_and_phase_boundaries(self) -> None:
+        boundary = "2026-12-17T09:00:00Z"
+        self.codex_session("thread-one", [
+            codex_row("2026-12-17T08:00:00Z", 0, 0, 0), codex_row(T_START, 1, 0, 1),
+        ])
+        row = dict(standalone(boundary, pi_usage(10, 1, 2, 3)), id="summary")
+        self.pi_session("sess-retry", [
+            row, pi_msg(T_START, pi_usage(7, 0, 0, 0)), row,
+            standalone(T_END, pi_usage(99, 0, 0, 0)),
+        ])
+        self.write_manifest(manifest_doc({
+            "worker": {"session_id": "sess-retry", "attempts": [
+                attempt("start", T_START, boundary, 1), attempt("retry", boundary, T_END),
+            ]},
+        }, phases=[{"name": "dispatch", "started_at": T_START},
+                   {"name": "supervision", "started_at": boundary}]))
+        args = ["--task", TASK, "--by-phase"]
+        report = self.ok(args)
+        self.assertTrue(report["complete"], report["diagnostics"])
+        pi = report["pi"]
+        self.assertEqual(pi["totals_basis"], "assistant")
+        worker = pi["by_worker"]["worker"]
+        first, retry = worker["attempts"]
+        early, late = [phase["pi"] for phase in report["phases"]]
+        self.assertEqual(worker["ignored_messages_outside_task"], 0)
+        self.assertEqual(retry["status"], "ok")
+        for section in (first, early):
+            self.assertNotIn("other_usage", section)
+            self.assertEqual(section["totals"]["input_tokens"], 7)
+        for section in (pi, worker, retry, late, late["by_worker"]["worker"]):
+            self.assertEqual(section["duplicates_ignored"], 1)
+            group, = section["other_usage"]
+            self.assertEqual(group["records"], 1)
+            self.assertEqual(group["totals"]["input_tokens"], 10)
+        self.assertEqual(late["messages"], 0)
+        self.assertEqual(retry["totals"]["input_tokens"], 0)
+        prices = self.base / "prices.json"
+        self.write_json(prices, {"codex": {"uncached_input": 1, "output": 1}, "pi": {"input": 1}})
+        priced = self.ok([*args, "--prices", str(prices)])
+        self.assertFalse(priced["complete"])
+        self.assertIn("pi_other_usage_unpriced", [d["code"] for d in priced["diagnostics"]])
+        self.assertEqual(priced["pricing"]["status"], "partial")
+        self.assertAlmostEqual(priced["pricing"]["costs"]["pi"]["total"], 7e-6)
+        self.assertIsNone(priced["pricing"]["costs"]["total"])
+        self.assertAlmostEqual(priced["phases"][0]["costs"]["total"], 9e-6)
+        self.assertIsNone(priced["phases"][1]["costs"]["total"])
+
+    def test_standalone_only_in_gaps_and_overlapping_attempts(self) -> None:
+        boundary = "2026-12-17T09:00:00Z"
+        self.codex_session("thread-one", [
+            codex_row("2026-12-17T08:00:00Z", 0, 0, 0), codex_row(boundary, 1, 0, 1),
+        ])
+        self.pi_session("sess-other", [
+            standalone(T_START, {"totalTokens": 3}), standalone(boundary, {"totalTokens": 4}),
+        ])
+        self.write_manifest(manifest_doc({
+            "worker": {"session_id": "sess-other", "attempts": [
+                attempt("start", boundary, T_END), attempt("followup", boundary, T_END),
+            ]},
+        }, phases=[{"name": "dispatch", "started_at": boundary}]))
+        report = self.ok(["--task", TASK, "--by-phase"])
+        self.assertEqual({d["code"] for d in report["diagnostics"]},
+                         {"pi_usage_outside_attempts", "pi_usage_outside_phases", "attempt_overlap"})
+        pi = report["pi"]
+        worker = pi["by_worker"]["worker"]
+        self.assertEqual(worker["status"], "ok")
+        self.assertEqual(worker["messages"], 0)
+        self.assertEqual(pi["other_usage"][0]["totals"]["total_tokens"], 7)
+        for section in (pi["unphased"], worker["outside_attempts"]):
+            self.assertEqual(section["other_usage"][0]["totals"]["total_tokens"], 3)
+        first, second = worker["attempts"]
+        self.assertEqual(first["other_usage"][0]["totals"]["total_tokens"], 4)
+        self.assertNotIn("other_usage", second)
+        self.assertEqual(second["status"], "empty")
+
     def test_prices_per_million_and_missing_rate_without_defaults(self) -> None:
         self.write_rows(
             self.home / ".codex" / "sessions" / "2026" / "12" / "17" / "rollout-2026-12-17T08-00-00-thread-one.jsonl",
@@ -796,6 +947,11 @@ class TaskUsageCliTest(unittest.TestCase):
         self.assertEqual(len(twins["candidates"]), 2)
         self.assertEqual(parsed["phases"][0]["codex"]["status"], "missing_file")
         self.assertIsNone(parsed["phases"][0]["codex"]["totals"])
+        prices = self.base / "prices.json"
+        self.write_json(prices, {"pi": {"input": 2}})
+        priced = self.ok(["--task", TASK, "--by-phase", "--prices", str(prices)])
+        self.assertIsNone(priced["pricing"]["costs"]["pi"])
+        self.assertIsNone(priced["phases"][0]["costs"]["pi"])
 
     def test_codex_missing_baseline_and_malformed_counter(self) -> None:
         no_baseline = self.base / "codex-no-baseline.jsonl"
